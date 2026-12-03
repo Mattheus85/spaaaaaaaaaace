@@ -356,14 +356,19 @@ func _complete_race() -> void:
 
 	var t_type: int = int(_track.active_track_type) if (_track != null and "active_track_type" in _track) else 1
 	var seed_val: int = int(_track.active_seed) if (_track != null and "active_seed" in _track) else 0
-	var tier := _get_ship_tier()
+	var build_stats := _get_ship_build_stats()
+	var league: String = str(build_stats.get("league", "D"))
+	var pi: int = int(build_stats.get("pi", 100))
+	var build_code: String = str(build_stats.get("build_code", ""))
 	var weight_idx := _get_ship_weight_class_index()
 	var ship_class := _get_ship_weight_class_label()
 	var delta_str := ""
 
 	var gs := get_node_or_null("/root/GameState")
-	if gs != null:
-		var res: Dictionary = gs.record_run_time(t_type, seed_val, tier, weight_idx, race_time)
+	if gs != null and gs.has_method("record_run_time_for_league"):
+		var res: Dictionary = gs.record_run_time_for_league(
+			t_type, seed_val, league, pi, weight_idx, build_code, race_time
+		)
 		_last_finish_is_best = bool(res["is_new_best"])
 		var prev_time: float = float(res["prev_time"])
 		if _last_finish_is_best:
@@ -383,6 +388,9 @@ func _complete_race() -> void:
 			session_best_times[key] = {
 				"time": race_time,
 				"ship_class": ship_class,
+				"build_code": build_code,
+				"pi": pi,
+				"league": league,
 			}
 		else:
 			_last_finish_is_best = false
@@ -393,22 +401,29 @@ func _complete_race() -> void:
 
 func _get_active_best_record() -> Dictionary:
 	var gs := get_node_or_null("/root/GameState")
-	if gs != null:
+	var league: String = str(_get_ship_build_stats().get("league", "D"))
+	if gs != null and gs.has_method("get_best_for_active_league"):
 		var t_type: int = int(_track.active_track_type) if (_track != null and "active_track_type" in _track) else 1
 		var seed_val: int = int(_track.active_seed) if (_track != null and "active_seed" in _track) else 0
-		return gs.get_best_for_active_run(t_type, seed_val, _get_ship_tier())
+		return gs.get_best_for_active_league(t_type, seed_val, league)
 	return session_best_times.get(_current_record_key(), {})
 
 
 func _show_finish_overlay(delta_str: String) -> void:
 	if _finish_panel == null:
 		return
+	var build_stats := _get_ship_build_stats()
+	var league: String = str(build_stats.get("league", "D"))
+	var pi: int = int(build_stats.get("pi", 100))
+	var code: String = str(build_stats.get("build_code", ""))
 	var best_rec: Dictionary = _get_active_best_record()
 	var best_t: float = float(best_rec.get("time", race_time))
 	var best_cls: String = str(best_rec.get("ship_class", _get_ship_weight_class_label()))
+	var best_code: String = str(best_rec.get("build_code", code))
+	var best_suffix := (" [%s]" % best_code) if not best_code.is_empty() else ""
 
 	if _last_finish_is_best:
-		_finish_title_label.text = "FINISH — NEW SESSION BEST!"
+		_finish_title_label.text = "FINISH — NEW %s LEAGUE BEST!" % league
 		_finish_title_label.add_theme_color_override("font_color", Color(0.35, 1.0, 0.65, 1.0))
 	else:
 		_finish_title_label.text = "FINISH!"
@@ -424,12 +439,23 @@ func _show_finish_overlay(delta_str: String) -> void:
 	else:
 		track_label = "Track"
 	var seed_val: int = int(_track.active_seed) if (_track != null and "active_seed" in _track) else 0
-	var tier_num: int = _get_ship_tier()
+	var code_tag := (" [%s]" % code) if not code.is_empty() else ""
 	_finish_details_label.text = (
 		"%s  #%d\n"
-		+ "Ship: %s (Tier %d)\n"
-		+ "Session Best (Tier %d): %s (%s)"
-	) % [track_label, seed_val, _get_ship_weight_class_label(), tier_num, tier_num, format_time(best_t), best_cls]
+		+ "Drone: %s%s  —  %s %d\n"
+		+ "Session Best (%s League): %s (%s%s)"
+	) % [
+		track_label,
+		seed_val,
+		_get_ship_weight_class_label(),
+		code_tag,
+		league,
+		pi,
+		league,
+		format_time(best_t),
+		best_cls,
+		best_suffix,
+	]
 
 	_finish_note_label.text = ""
 	_finish_panel.visible = true
@@ -453,6 +479,28 @@ func _on_main_menu_pressed() -> void:
 		_finish_note_label.text = "Main Menu scene not found."
 
 
+func _get_ship_build_stats() -> Dictionary:
+	var gs := get_node_or_null("/root/GameState")
+	if gs != null and gs.has_method("compute_custom_ship_stats"):
+		if _ship != null and _ship.has_method("get_build_tiers"):
+			var t: Dictionary = _ship.get_build_tiers()
+			return gs.compute_custom_ship_stats(
+				int(t["size_idx"]),
+				int(t["hull_tier"]),
+				int(t["engine_tier"]),
+				int(t["rcs_tier"]),
+				int(t["hms_tier"])
+			)
+		return gs.compute_custom_ship_stats(
+			int(gs.selected_weight_class),
+			int(gs.selected_hull_tier),
+			int(gs.selected_engine_tier),
+			int(gs.selected_rcs_tier),
+			int(gs.selected_hms_tier)
+		)
+	return {"league": "D", "pi": 100, "build_code": ""}
+
+
 func _get_ship_weight_class_index() -> int:
 	if _ship != null and "installed_hull" in _ship and _ship.installed_hull != null:
 		return clampi(int(_ship.installed_hull.size_class), 0, 2)
@@ -462,8 +510,8 @@ func _get_ship_weight_class_index() -> int:
 func _current_record_key() -> String:
 	var t_type: int = int(_track.active_track_type) if (_track != null and "active_track_type" in _track) else 1
 	var seed_val: int = int(_track.active_seed) if (_track != null and "active_seed" in _track) else 0
-	var tier := _get_ship_tier()
-	return "%d_%d_T%d" % [t_type, seed_val, tier]
+	var league: String = str(_get_ship_build_stats().get("league", "D"))
+	return "%d_%d_L%s" % [t_type, seed_val, league]
 
 
 func _get_ship_tier() -> int:
@@ -494,13 +542,16 @@ func _update_hud() -> void:
 			if next_gate_index >= total_checkpoints
 			else "CP %d / %d" % [next_gate_index, total_checkpoints]
 		)
+		var build_stats := _get_ship_build_stats()
+		var league: String = str(build_stats.get("league", "D"))
+		var pi: int = int(build_stats.get("pi", 100))
 		var best_rec: Dictionary = _get_active_best_record()
 		var best_text := (
-			"BEST: %s (%s)" % [format_time(float(best_rec["time"])), str(best_rec["ship_class"])]
+			"BEST (%s): %s" % [league, format_time(float(best_rec["time"]))]
 			if not best_rec.is_empty()
-			else "BEST: --:--.--"
+			else "BEST (%s): --:--.--" % league
 		)
-		_status_label.text = "%s   |   %s" % [cp_text, best_text]
+		_status_label.text = "%s   |   %s %d   |   %s" % [cp_text, league, pi, best_text]
 
 	if _backup_drones_label != null:
 		_backup_drones_label.text = "Backup Drones: %d" % backup_drones

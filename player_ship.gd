@@ -215,11 +215,10 @@ func _ready() -> void:
 
 	if gs != null and bool(gs.launched_from_menu):
 		_active_size_index = clampi(int(gs.selected_weight_class), 0, 2)
-		var init_tier := clampi(int(gs.selected_tech_tier), 1, 4)
-		_hull_tier = init_tier
-		_engine_tier = init_tier
-		_rcs_tier = init_tier
-		_hms_tier = init_tier
+		_hull_tier = clampi(int(gs.selected_hull_tier), 1, 4)
+		_engine_tier = clampi(int(gs.selected_engine_tier), 1, 4)
+		_rcs_tier = clampi(int(gs.selected_rcs_tier), 1, 4)
+		_hms_tier = clampi(int(gs.selected_hms_tier), 0, 4)
 		equip_size_and_tiers(_active_size_index, _hull_tier, _engine_tier, _rcs_tier, _hms_tier)
 		return
 
@@ -288,10 +287,25 @@ func _load_rcs_part(size_index: int, tier: int) -> RCSPart:
 
 
 func _load_hms_part(size_index: int, tier: int) -> ShipPart:
+	if tier <= 0:
+		return null
 	var s_key := SIZE_KEYS[clampi(size_index, 0, 2)]
 	var t := clampi(tier, 1, 4)
 	var path := "res://parts/hms/%s/tier_%d/hms_%s_t%d_%s.tres" % [s_key, t, s_key, t, HMS_TIER_SLUGS[t - 1]]
 	return load(path) as ShipPart
+
+
+func get_build_tiers() -> Dictionary:
+	var hms_t := 0
+	if has_hms() and installed_hms != null:
+		hms_t = clampi(installed_hms.tech_tier, 1, 4)
+	return {
+		"size_idx": _active_size_index,
+		"hull_tier": clampi(installed_hull.tech_tier if installed_hull != null else _hull_tier, 1, 4),
+		"engine_tier": clampi(installed_thruster.tech_tier if installed_thruster != null else _engine_tier, 1, 4),
+		"rcs_tier": clampi(installed_rcs.tech_tier if installed_rcs != null else _rcs_tier, 1, 4),
+		"hms_tier": hms_t,
+	}
 
 
 func equip_ship(data: ShipData) -> void:
@@ -325,7 +339,7 @@ func equip_size_and_tiers(
 	_hull_tier = clampi(hull_tier, 1, 4)
 	_engine_tier = clampi(engine_tier, 1, 4)
 	_rcs_tier = clampi(rcs_tier, 1, 4)
-	_hms_tier = clampi(hms_tier if hms_tier > 0 else _hull_tier, 1, 4)
+	_hms_tier = clampi(hms_tier if hms_tier >= 0 else _hull_tier, 0, 4)
 
 	var base_preset: ShipData = ship_small
 	match _active_size_index:
@@ -345,7 +359,7 @@ func equip_size_and_tiers(
 	installed_hull = hull_res if hull_res != null else (base_preset.hull if base_preset != null else null)
 	installed_thruster = eng_res if eng_res != null else (base_preset.thruster if base_preset != null else null)
 	installed_rcs = rcs_res if rcs_res != null else (base_preset.rcs if base_preset != null else null)
-	installed_hms = hms_res if hms_res != null else (base_preset.hms if base_preset != null else null)
+	installed_hms = null if _hms_tier == 0 else (hms_res if hms_res != null else (base_preset.hms if base_preset != null else null))
 	installed_aux_parts = base_preset.aux_parts.duplicate() if base_preset != null else []
 
 	_initial_fuel_mass = maxf(installed_hull.fuel_capacity_kg, 0.0) if installed_hull != null else 0.0
