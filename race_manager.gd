@@ -56,6 +56,7 @@ var _countdown_label: Label = null
 var _backup_drones_label: Label = null
 var _pause_panel: PanelContainer = null
 var _btn_pause_resume: Button = null
+var _btn_pause_control_style: Button = null
 var _btn_pause_telemetry: Button = null
 var _btn_pause_restart: Button = null
 var _btn_pause_menu: Button = null
@@ -162,9 +163,25 @@ func set_paused(paused_state: bool) -> void:
 	if _pause_panel != null:
 		_pause_panel.visible = is_paused
 	if is_paused:
+		_refresh_pause_control_style_button()
 		_refresh_pause_telemetry_button()
 		if _btn_pause_resume != null:
 			_btn_pause_resume.grab_focus()
+
+
+func _refresh_pause_control_style_button() -> void:
+	if _btn_pause_control_style == null:
+		return
+	var gs := get_node_or_null("/root/GameState")
+	var style_name: String = str(gs.get_control_style_name()) if (gs != null and gs.has_method("get_control_style_name")) else "Point"
+	_btn_pause_control_style.text = "Control Style: %s" % style_name
+
+
+func _on_pause_control_style_pressed() -> void:
+	var gs := get_node_or_null("/root/GameState")
+	if gs != null and gs.has_method("cycle_control_style"):
+		gs.cycle_control_style()
+	_refresh_pause_control_style_button()
 
 
 func _refresh_pause_telemetry_button() -> void:
@@ -713,8 +730,8 @@ func _build_ui() -> void:
 	_pause_panel.anchor_bottom = 0.5
 	_pause_panel.offset_left = -210.0
 	_pause_panel.offset_right = 210.0
-	_pause_panel.offset_top = -165.0
-	_pause_panel.offset_bottom = 165.0
+	_pause_panel.offset_top = -195.0
+	_pause_panel.offset_bottom = 195.0
 	_pause_panel.grow_horizontal = Control.GROW_DIRECTION_BOTH
 	_pause_panel.grow_vertical = Control.GROW_DIRECTION_BOTH
 	_pause_panel.add_theme_stylebox_override("panel", _make_panel_style(Color(0.35, 0.82, 1.0, 0.78)))
@@ -738,6 +755,12 @@ func _build_ui() -> void:
 	_btn_pause_resume.custom_minimum_size = Vector2(260.0, 44.0)
 	_btn_pause_resume.pressed.connect(func() -> void: set_paused(false))
 	pause_vbox.add_child(_btn_pause_resume)
+
+	_btn_pause_control_style = Button.new()
+	_btn_pause_control_style.text = "Control Style: Point"
+	_btn_pause_control_style.custom_minimum_size = Vector2(260.0, 44.0)
+	_btn_pause_control_style.pressed.connect(_on_pause_control_style_pressed)
+	pause_vbox.add_child(_btn_pause_control_style)
 
 	_btn_pause_telemetry = Button.new()
 	_btn_pause_telemetry.text = "Show Telemetry: OFF"

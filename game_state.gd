@@ -53,6 +53,19 @@ const TIER_BLURBS: PackedStringArray = [
 
 const LEAGUE_ORDER: PackedStringArray = ["D", "C", "B", "A", "S", "X"]
 
+enum ControlStyle {
+	POINT = 0,
+	TURN = 1,
+	FREE_SPIN = 2,
+}
+
+const CONTROL_STYLE_NAMES: PackedStringArray = ["Point", "Turn", "Free Spin"]
+const CONTROL_STYLE_DESCRIPTIONS: PackedStringArray = [
+	"Point: Left stick aims your nose directly toward the stick's direction.",
+	"Turn: Left/Right sets target turn speed (CCW/CW); releasing auto-stops spin.",
+	"Free Spin: Direct analog RCS torque (CCW/CW) with no spin cap; releasing auto-stops spin.",
+]
+
 # 5 curated deterministic preset circuits spanning all archetypes (visually verified clean)
 const PRESET_TRACKS: Array[Dictionary] = [
 	{
@@ -96,6 +109,7 @@ const RANDOM_TRACK_INDEX: int = 5
 
 # Active selections
 signal telemetry_visibility_changed(is_visible: bool)
+signal control_style_changed(style: int)
 
 var selected_track_index: int = 0
 var random_track_seed: int = 0
@@ -109,6 +123,7 @@ var selected_hms_tier: int = 1     # 0 = None (Uncooled), 1..4 = HMS Tier
 var launched_from_menu: bool = false
 var skip_title_screen: bool = false
 var show_telemetry: bool = false
+var control_style: int = ControlStyle.POINT
 
 # In-memory session best times keyed by "<track_id>_L<league>" ->
 #   { "time": float, "weight_class": int, "ship_class": String, "build_code": String, "pi": int, "league": String }
@@ -160,6 +175,24 @@ func set_show_telemetry(enabled: bool) -> void:
 func toggle_telemetry() -> bool:
 	set_show_telemetry(not show_telemetry)
 	return show_telemetry
+
+
+func set_control_style(style: int) -> void:
+	control_style = posmod(style, CONTROL_STYLE_NAMES.size())
+	control_style_changed.emit(control_style)
+
+
+func cycle_control_style() -> int:
+	set_control_style((control_style + 1) % CONTROL_STYLE_NAMES.size())
+	return control_style
+
+
+func get_control_style_name() -> String:
+	return CONTROL_STYLE_NAMES[clampi(control_style, 0, CONTROL_STYLE_NAMES.size() - 1)]
+
+
+func get_control_style_description() -> String:
+	return CONTROL_STYLE_DESCRIPTIONS[clampi(control_style, 0, CONTROL_STYLE_DESCRIPTIONS.size() - 1)]
 
 
 func set_standard_loadout(weight_class: int, tech_tier: int) -> void:

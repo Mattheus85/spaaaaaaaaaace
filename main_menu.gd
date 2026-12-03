@@ -41,6 +41,8 @@ var _footer_label: Label = null
 # Mode buttons
 var _btn_quick_race: Button = null
 var _btn_custom_garage: Button = null
+var _btn_control_style: Button = null
+var _control_style_desc_label: Label = null
 var _btn_telemetry_toggle: Button = null
 var _btn_quit: Button = null
 
@@ -223,6 +225,7 @@ func _show_screen(screen: Screen) -> void:
 			_footer_label.text = "START / A / CLICK: Begin"
 		Screen.MODE:
 			_footer_label.text = "D-Pad / Stick: Navigate   |   A: Select   |   B: Back"
+			_refresh_control_style_ui()
 			_refresh_telemetry_button()
 			if GameState.custom_build_mode and _btn_custom_garage != null:
 				_btn_custom_garage.grab_focus()
@@ -291,6 +294,13 @@ func _refresh_track_preview(track_idx: int) -> void:
 func _refresh_telemetry_button() -> void:
 	if _btn_telemetry_toggle != null:
 		_btn_telemetry_toggle.text = "Show Telemetry: %s" % ("ON" if GameState.show_telemetry else "OFF")
+
+
+func _refresh_control_style_ui() -> void:
+	if _btn_control_style != null:
+		_btn_control_style.text = "Control Style: %s" % GameState.get_control_style_name()
+	if _control_style_desc_label != null:
+		_control_style_desc_label.text = GameState.get_control_style_description()
 
 
 func _on_reroll_pressed() -> void:
@@ -755,16 +765,16 @@ func _build_ui() -> void:
 	# --- 2. MODE SELECT (Standard Quick-Pick vs Custom Build-a-Drone Garage) ---
 	_mode_box = PanelContainer.new()
 	_mode_box.set_anchors_preset(Control.PRESET_CENTER)
-	_mode_box.offset_left = -260.0
-	_mode_box.offset_right = 260.0
-	_mode_box.offset_top = -220.0
-	_mode_box.offset_bottom = 220.0
+	_mode_box.offset_left = -270.0
+	_mode_box.offset_right = 270.0
+	_mode_box.offset_top = -270.0
+	_mode_box.offset_bottom = 270.0
 	_mode_box.add_theme_stylebox_override("panel", _make_panel_style())
 	add_child(_mode_box)
 
 	var mode_v := VBoxContainer.new()
 	mode_v.alignment = BoxContainer.ALIGNMENT_CENTER
-	mode_v.add_theme_constant_override("separation", 16)
+	mode_v.add_theme_constant_override("separation", 14)
 	_mode_box.add_child(mode_v)
 
 	var mode_title := Label.new()
@@ -774,28 +784,43 @@ func _build_ui() -> void:
 	mode_title.text = "SELECT MODE"
 	mode_v.add_child(mode_title)
 
-	_btn_quick_race = _make_menu_button("Quick Race (Standard Drones)", Vector2(390.0, 56.0))
+	_btn_quick_race = _make_menu_button("Quick Race (Standard Drones)", Vector2(410.0, 54.0))
 	_btn_quick_race.pressed.connect(func() -> void:
 		GameState.custom_build_mode = false
 		_show_screen(Screen.TRACK)
 	)
 	mode_v.add_child(_btn_quick_race)
 
-	_btn_custom_garage = _make_menu_button("Custom Garage (Build-a-Drone)", Vector2(390.0, 56.0))
+	_btn_custom_garage = _make_menu_button("Custom Garage (Build-a-Drone)", Vector2(410.0, 54.0))
 	_btn_custom_garage.pressed.connect(func() -> void:
 		GameState.custom_build_mode = true
 		_show_screen(Screen.TRACK)
 	)
 	mode_v.add_child(_btn_custom_garage)
 
-	_btn_telemetry_toggle = _make_menu_button("Show Telemetry: OFF", Vector2(390.0, 48.0))
+	_btn_control_style = _make_menu_button("Control Style: Point", Vector2(410.0, 48.0))
+	_btn_control_style.pressed.connect(func() -> void:
+		GameState.cycle_control_style()
+		_refresh_control_style_ui()
+	)
+	mode_v.add_child(_btn_control_style)
+
+	_control_style_desc_label = Label.new()
+	_control_style_desc_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_control_style_desc_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_control_style_desc_label.custom_minimum_size = Vector2(410.0, 38.0)
+	_control_style_desc_label.add_theme_font_size_override("font_size", 14)
+	_control_style_desc_label.add_theme_color_override("font_color", Color(0.66, 0.86, 1.0, 0.92))
+	mode_v.add_child(_control_style_desc_label)
+
+	_btn_telemetry_toggle = _make_menu_button("Show Telemetry: OFF", Vector2(410.0, 46.0))
 	_btn_telemetry_toggle.pressed.connect(func() -> void:
 		GameState.toggle_telemetry()
 		_refresh_telemetry_button()
 	)
 	mode_v.add_child(_btn_telemetry_toggle)
 
-	_btn_quit = _make_menu_button("Quit", Vector2(390.0, 48.0))
+	_btn_quit = _make_menu_button("Quit", Vector2(410.0, 46.0))
 	_btn_quit.pressed.connect(func() -> void: get_tree().quit())
 	mode_v.add_child(_btn_quit)
 

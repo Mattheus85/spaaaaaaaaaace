@@ -22,6 +22,9 @@ enum ModuleRole {
 ## Multiplier applied to shear_g_limit when impact force pushes straight along the
 ## module's axial centerline into the hub (compression) vs perpendicular (90 deg shear).
 @export_range(1.0, 5.0, 0.1) var axial_strength_multiplier: float = 2.2
+## Baseline Tier 1 pure straight-line tensile G-limit under sustained centrifugal spin
+## (much higher than sideways tip-hit bending shear because there is no bending lever arm).
+@export_range(10.0, 2000.0, 5.0) var tensile_g_limit: float = 200.0
 
 @export_group("Thermal Properties")
 ## Normal cool operating temperature (C) when the HMS keeps up with incoming heat.

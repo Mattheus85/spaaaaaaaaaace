@@ -87,6 +87,14 @@ const DebrisBodyScript = preload("res://debris_body.gd")
 @export var rcs_min_off_time: float = 0.08
 ## Fraction of derived RCS torque required to trigger a visual puff (filters stick micro-jitter).
 @export var rcs_visual_torque_threshold: float = 0.05
+## Maximum target angular speed (rad/s) at full stick deflection in Turn (fly-by-wire) mode (4*PI = 2 rev/s).
+@export var turn_mode_max_speed_rad_s: float = 4.0 * PI
+## Analog stick response curve exponent in Turn mode (>1.0 gives finer precision near center).
+@export_range(1.0, 3.0, 0.1) var turn_mode_stick_curve: float = 1.6
+## Horizontal left-stick deadband used in Turn and Free Spin modes.
+@export_range(0.02, 0.4, 0.01) var turn_stick_deadband: float = 0.12
+## Optional control style override (-1 = use GameState.control_style, 0=Point, 1=Turn, 2=Free Spin).
+@export_range(-1, 2) var control_style_override: int = -1
 
 # ---------------------------------------------------------------------------
 # Overburn & Stefan-Boltzmann Thermal Physics
@@ -198,6 +206,7 @@ var _rcs_nozzles: Array[Dictionary] = []
 
 @onready var _telemetry_panel: Control = get_node_or_null("TelemetryLayer/TelemetryPanel")
 @onready var _telemetry_label: Label = get_node_or_null("TelemetryLayer/TelemetryPanel/TelemetryLabel")
+@onready var _controls_label: Label = get_node_or_null("TelemetryLayer/ControlsPanel/ControlsLabel")
 @onready var _track: Node = get_parent().get_node_or_null("Track") if get_parent() != null else null
 
 
@@ -212,6 +221,10 @@ func _ready() -> void:
 	if gs != null and gs.has_signal("telemetry_visibility_changed"):
 		if not gs.telemetry_visibility_changed.is_connected(_on_telemetry_visibility_changed):
 			gs.telemetry_visibility_changed.connect(_on_telemetry_visibility_changed)
+	if gs != null and gs.has_signal("control_style_changed"):
+		if not gs.control_style_changed.is_connected(_on_control_style_changed):
+			gs.control_style_changed.connect(_on_control_style_changed)
+	_refresh_controls_hint()
 
 	if gs != null and bool(gs.launched_from_menu):
 		_active_size_index = clampi(int(gs.selected_weight_class), 0, 2)
@@ -245,6 +258,111 @@ func _ready() -> void:
 func _on_telemetry_visibility_changed(is_visible: bool) -> void:
 	if _telemetry_panel != null:
 		_telemetry_panel.visible = is_visible
+
+
+func _on_control_style_changed(_style: int) -> void:
+	_refresh_controls_hint()
+
+
+func get_active_control_style() -> int:
+	if control_style_override >= 0:
+		return clampi(control_style_override, 0, 2)
+	var gs := get_node_or_null("/root/GameState")
+	if gs != null and "control_style" in gs:
+		return clampi(int(gs.control_style), 0, 2)
+	return 0
+
+
+func _refresh_controls_hint() -> void:
+	if _controls_label == null:
+		return
+	var stick_line := "L-Stick: Aim"
+	match get_active_control_style():
+		1:
+			stick_line = "L-Stick: Turn (CCW/CW)"
+		2:
+			stick_line = "L-Stick: Free Spin"
+	_controls_label.text = (
+		"%s\n"
+		+ "RT: Main Thruster\n"
+		+ "A: Overburn\n"
+		+ "LB: Stabilize\n"
+		+ "B: Respawn\n"
+		+ "Select: Restart\n"
+		+ "Start: Menu"
+	) % stick_line
+
+
+func get_safe_structural_angular_speed_rad_s() -> float:
+	if _modular_parts.is_empty():
+		return turn_mode_max_speed_rad_s
+	var tier_mult := _get_hull_tier_strength_multiplier()
+	var min_break_omega := INF
+	for entry in _modular_parts:
+		var props := _compute_module_mass_and_inertia(entry)
+		var r_len: float = ((props["com_ship_m"] as Vector2) - _center_of_mass_m).length()
+		if r_len < 0.05:
+			continue
+		var tensile_limit_g: float = (
+			float(entry.get("tensile_g_limit", 200.0))
+			* tier_mult
+			* 0.97 # Conservative lower bound accounting for weld tolerance
+		)
+		var break_omega := sqrt((tensile_limit_g * STANDARD_GRAVITY) / r_len)
+		min_break_omega = minf(min_break_omega, break_omega)
+	if min_break_omega == INF:
+		return turn_mode_max_speed_rad_s
+	# Fly-by-wire governor caps safely at 85% of weakest part's breakup speed
+	return min_break_omega * 0.85
+
+
+func _compute_rotational_rcs_torque(stick: Vector2, delta: float) -> float:
+	if fuel_mass <= 0.0 or _current_rcs_torque <= 0.0 or _inertia_si <= 0.0 or delta <= 0.0:
+		return 0.0
+
+	var style := get_active_control_style()
+	if style == 0:
+		# POINT MODE: Left stick points the nose directly at that compass heading
+		if stick.length() > 0.2:
+			var target_rot: float = stick.angle() + PI * 0.5
+			var error: float = wrapf(target_rot - rotation, -PI, PI)
+			var abs_error: float = abs(error)
+			var abs_vel: float = abs(angular_velocity)
+
+			if abs_error < aim_deadband_rad:
+				if abs_vel < 0.08:
+					angular_velocity = 0.0
+					return 0.0
+				var stop_torque: float = -angular_velocity * _inertia_si / delta
+				return clampf(stop_torque, -_current_rcs_torque, _current_rcs_torque)
+
+			var alpha: float = _current_rcs_torque / _inertia_si
+			var alpha_brake: float = alpha / maxf(brake_multiplier, 1.0)
+			var desired_speed: float = minf(sqrt(2.0 * alpha_brake * abs_error), abs_error / delta)
+			var desired_vel: float = signf(error) * desired_speed
+			var required_torque: float = (desired_vel - angular_velocity) * _inertia_si / delta
+			return clampf(required_torque, -_current_rcs_torque, _current_rcs_torque)
+	else:
+		# TURN (1 = Fly-by-Wire Rate w/ Structural Redline Governor) or FREE SPIN (2 = Uncapped Torque)
+		var turn_axis := stick.x
+		var db := clampf(turn_stick_deadband, 0.02, 0.45)
+		if absf(turn_axis) > db:
+			var mag := clampf((absf(turn_axis) - db) / maxf(1.0 - db, 0.01), 0.0, 1.0)
+			if style == 1:
+				var curved := pow(mag, maxf(turn_mode_stick_curve, 1.0))
+				var governed_max := minf(maxf(turn_mode_max_speed_rad_s, 0.1), get_safe_structural_angular_speed_rad_s())
+				var target_vel := signf(turn_axis) * curved * governed_max
+				var req_torque := (target_vel - angular_velocity) * _inertia_si / delta
+				return clampf(req_torque, -_current_rcs_torque, _current_rcs_torque)
+			else:
+				return signf(turn_axis) * mag * _current_rcs_torque
+
+	# Always auto-correct to despin cleanly to 0 rad/s when no rotational input is held
+	if absf(angular_velocity) > 0.001:
+		var stop_torque: float = -angular_velocity * _inertia_si / delta
+		return clampf(stop_torque, -_current_rcs_torque, _current_rcs_torque)
+	angular_velocity = 0.0
+	return 0.0
 
 
 func _sync_indices_from_installed_parts() -> void:
@@ -925,6 +1043,7 @@ func _rebuild_hull_visuals(clear_existing_debris: bool = true) -> void:
 				var weight: float
 				var shear_limit := 11.0
 				var axial_mult := 2.2
+				var tensile_limit := 200.0
 				var base_temp_c := 20.0
 				var max_temp_c := 400.0
 				var spec_heat := 0.045
@@ -934,6 +1053,7 @@ func _rebuild_hull_visuals(clear_existing_debris: bool = true) -> void:
 					weight = maxf(float(part_node.hull_mass_weight), 0.0)
 					shear_limit = maxf(float(part_node.shear_g_limit), 1.0)
 					axial_mult = maxf(float(part_node.axial_strength_multiplier), 1.0)
+					tensile_limit = maxf(float(part_node.tensile_g_limit), 10.0)
 					base_temp_c = float(part_node.baseline_temp_c)
 					max_temp_c = maxf(float(part_node.max_temp_c), base_temp_c + 10.0)
 					spec_heat = maxf(float(part_node.specific_heat_kj_per_kg_c), 0.005)
@@ -944,12 +1064,14 @@ func _rebuild_hull_visuals(clear_existing_debris: bool = true) -> void:
 					if role == ShipModuleScript.ModuleRole.FUEL_TANK:
 						shear_limit = 32.0
 						axial_mult = 1.0
+						tensile_limit = 320.0
 						max_temp_c = 220.0
 						spec_heat = 0.055
 						tap_frac = 0.50
 					elif role == ShipModuleScript.ModuleRole.TRANSMITTER:
 						shear_limit = 22.0
 						axial_mult = 1.5
+						tensile_limit = 160.0
 						max_temp_c = 100.0
 						spec_heat = 0.055
 						idle_heat_kw = 0.2
@@ -957,6 +1079,7 @@ func _rebuild_hull_visuals(clear_existing_debris: bool = true) -> void:
 					elif role == ShipModuleScript.ModuleRole.MAIN_ENGINE:
 						shear_limit = 17.0
 						axial_mult = 1.8
+						tensile_limit = 260.0
 						max_temp_c = 600.0
 						spec_heat = 0.056
 						tap_frac = 1.0
@@ -974,6 +1097,8 @@ func _rebuild_hull_visuals(clear_existing_debris: bool = true) -> void:
 					"hull_mass_weight": weight,
 					"shear_g_limit": shear_limit,
 					"axial_strength_multiplier": axial_mult,
+					"tensile_g_limit": tensile_limit,
+					"weld_variance": randf_range(0.97, 1.03),
 					"axis_local": axis_local,
 					"area_m2": float(props["area_m2"]),
 					"centroid_m": props["centroid_m"] as Vector2,
@@ -1702,7 +1827,14 @@ func _execute_detach_module(info: Dictionary) -> void:
 	if not is_wrecked and not _has_main_engine and _rcs_nozzles.is_empty():
 		is_wrecked = true
 		controls_locked = true
-		_execute_fatal_wreck("PROPULSION LOST", float(info["impact_g"]), linear_velocity, angular_velocity, true)
+		_execute_fatal_wreck(
+			"PROPULSION LOST",
+			float(info["impact_g"]),
+			linear_velocity,
+			angular_velocity,
+			true,
+			bool(info.get("enter_z_immediately", false))
+		)
 
 
 func _execute_fatal_wreck(
@@ -1710,14 +1842,15 @@ func _execute_fatal_wreck(
 	impact_g: float,
 	ship_vel_px: Vector2,
 	ship_ang_vel: float,
-	emit_wreck_signal: bool = true
+	emit_wreck_signal: bool = true,
+	from_wall_impact: bool = true
 ) -> void:
 	_update_exhaust_visual(0.0, false)
 	var empty_throttles := PackedFloat32Array()
 	empty_throttles.resize(_rcs_nozzles.size())
 	_update_rcs_visuals(empty_throttles, 0.0)
 
-	var from_impact := impact_g > 0.01
+	var from_impact := from_wall_impact and impact_g > 0.01
 
 	# On core Hull Rupture, scatter every remaining attached module along its true rigid-body tangent
 	if reason == "HULL RUPTURE":
@@ -1795,8 +1928,8 @@ func _physics_process(delta: float) -> void:
 			is_overburning = false
 			_reset_module_thermals()
 
-	if Input.is_action_just_pressed("toggle_rotational_stabilization"):
-		rotational_stabilize = not rotational_stabilize
+	# Auto-despin is always active (decoupled rotational toggle disabled for now)
+	rotational_stabilize = true
 
 	# Support live drag-and-drop HullPart or override scene replacement in Remote Inspector
 	var desired_scene: PackedScene = _get_desired_hull_scene()
@@ -1832,47 +1965,12 @@ func _physics_process(delta: float) -> void:
 			overburn_active = true
 			main_throttle = 1.0
 
-		# Stick aim (draws from shared fuel_mass)
+		# Rotational control (Point / Turn / Free Spin, always auto-despinning when released)
 		var stick := Vector2(
 			Input.get_axis("look_left", "look_right"),
 			Input.get_axis("look_up", "look_down")
 		)
-		var aiming: bool = stick.length() > 0.2
-
-		if aiming:
-			if fuel_mass > 0.0 and _current_rcs_torque > 0.0:
-				var target_rot: float = stick.angle() + PI * 0.5
-				var error: float = wrapf(target_rot - rotation, -PI, PI)
-				var abs_error: float = abs(error)
-				var abs_vel: float = abs(angular_velocity)
-
-				# Inside angular deadband — stop residual spin without chasing stick micro-jitter
-				if abs_error < aim_deadband_rad:
-					if abs_vel < 0.08:
-						angular_velocity = 0.0
-					elif _inertia_si > 0.0 and delta > 0.0:
-						var stop_torque: float = -angular_velocity * _inertia_si / delta
-						desired_rcs_torque = clampf(stop_torque, -_current_rcs_torque, _current_rcs_torque)
-				elif _inertia_si > 0.0 and delta > 0.0:
-					# Time-optimal phase-plane speed profile with PWM fractional final-tick pulse
-					# so RCS never overshoots past the target into a 2-frame limit cycle.
-					var alpha: float = _current_rcs_torque / _inertia_si
-					var alpha_brake: float = alpha / maxf(brake_multiplier, 1.0)
-					var desired_speed: float = minf(sqrt(2.0 * alpha_brake * abs_error), abs_error / delta)
-					var desired_vel: float = signf(error) * desired_speed
-					var required_torque: float = (desired_vel - angular_velocity) * _inertia_si / delta
-					desired_rcs_torque = clampf(required_torque, -_current_rcs_torque, _current_rcs_torque)
-
-		# Rotational stabilize only when not aiming (draws from shared fuel_mass)
-		elif rotational_stabilize:
-			if fuel_mass > 0.0 and _current_rcs_torque > 0.0:
-				if abs(angular_velocity) > 0.001 and delta > 0.0:
-					# Fire full RCS torque when spinning fast, or a PWM fractional pulse on the
-					# final tick to land directly on 0.0 rad/s without overshooting.
-					var stop_torque: float = -angular_velocity * _inertia_si / delta
-					desired_rcs_torque = clampf(stop_torque, -_current_rcs_torque, _current_rcs_torque)
-				else:
-					angular_velocity = 0.0
+		desired_rcs_torque = _compute_rotational_rcs_torque(stick, delta)
 
 		# Momentum stabilize (uses main engine when nose is aligned opposite velocity;
 		# otherwise falls back to symmetric linear RCS — both draw from shared fuel_mass)
@@ -2001,10 +2099,92 @@ func _physics_process(delta: float) -> void:
 	if not hold_at_start and not is_wrecked:
 		_step_thermal_system(delta, active_throttle, overburn_burn_fraction)
 
+	# Real Centripetal / Centrifugal Structural Stress Check (a_c = omega^2 * r / g_0)
+	if destruction_enabled and not hold_at_start and not _wreck_drifting_z and not _modular_parts.is_empty():
+		_step_centripetal_stress()
+
 	_step_wreck_z_drift(delta)
 	_update_exhaust_visual(active_throttle, is_overburning)
 	_update_rcs_visuals(applied_rcs_throttles, delta)
 	_update_telemetry()
+
+
+func _step_centripetal_stress() -> void:
+	var omega := angular_velocity
+	var omega_sq := omega * omega
+	if omega_sq < 4.0:
+		return
+
+	var tier_mult := _get_hull_tier_strength_multiplier()
+	var worst_entry: Dictionary = {}
+	var worst_props: Dictionary = {}
+	var worst_ratio := 1.0
+	var worst_g := 0.0
+
+	for entry in _modular_parts:
+		var part_node: Node2D = entry["node"]
+		if not is_instance_valid(part_node):
+			continue
+		var props := _compute_module_mass_and_inertia(entry)
+		var r_m: Vector2 = (props["com_ship_m"] as Vector2) - _center_of_mass_m
+		var r_len := r_m.length()
+		if r_len < 0.04:
+			continue
+		var centripetal_g := (omega_sq * r_len) / STANDARD_GRAVITY
+		var tensile_limit_g: float = (
+			float(entry.get("tensile_g_limit", 200.0))
+			* tier_mult
+			* float(entry.get("weld_variance", 1.0))
+		)
+		var ratio := centripetal_g / maxf(tensile_limit_g, 0.1)
+		if ratio > worst_ratio:
+			worst_ratio = ratio
+			worst_entry = entry
+			worst_props = props
+			worst_g = centripetal_g
+
+	if worst_entry.is_empty():
+		return
+
+	# Snap the single most over-stressed module this tick; CoM immediately shifts on the next
+	# tick so unbalanced spin cascades naturally across the remaining arms.
+	var part_node: Node2D = worst_entry["node"]
+	var role: int = worst_entry["role"]
+	var ppm := maxf(pixels_per_meter, 0.001)
+	var ship_com_world := global_transform * center_of_mass
+	var part_com_world := global_transform * ((worst_props["com_ship_m"] as Vector2) * ppm)
+	var r_px := part_com_world - ship_com_world
+	var tangential_v := Vector2(-omega * r_px.y, omega * r_px.x)
+	var out_dir := r_px.normalized() if r_px.length_squared() > 0.1 else Vector2.RIGHT
+	var v_debris_px := linear_velocity + tangential_v
+
+	# Conservation of linear momentum recoil kick on the surviving ship
+	var m_part := float(worst_props["mass"])
+	var m_rem := maxf(mass - m_part, 1.0)
+	linear_velocity -= tangential_v * (m_part / m_rem)
+
+	_execute_detach_module({
+		"part_node": part_node,
+		"impact_g": worst_g,
+		"enter_z_immediately": false, # Mid-air spin tear-off stays on-plane until hitting a wall
+		"mass": m_part,
+		"inertia": float(worst_props["inertia"]),
+		"com_ship_m": worst_props["com_ship_m"],
+		"v_debris_px": v_debris_px,
+		"w_debris": omega,
+		"push_normal": out_dir,
+		"emit_signal": not is_wrecked,
+	})
+
+	if not is_wrecked:
+		if role == ShipModuleScript.ModuleRole.TRANSMITTER:
+			is_wrecked = true
+			controls_locked = true
+			_execute_fatal_wreck("SIGNAL LOST", worst_g, linear_velocity, angular_velocity, true, false)
+		elif role == ShipModuleScript.ModuleRole.FUEL_TANK:
+			is_wrecked = true
+			controls_locked = true
+			_execute_fatal_wreck("HULL RUPTURE", worst_g, linear_velocity, angular_velocity, true, false)
 
 
 func has_hms() -> bool:
