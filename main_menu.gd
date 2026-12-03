@@ -274,6 +274,7 @@ func _refresh_tier_details(tier_num: int) -> void:
 			"Hull: %s\n"
 			+ "Engine: %s (%.0f s Isp)\n"
 			+ "RCS: %s\n"
+			+ "HMS: %s (%.0f kW xfer)\n"
 			+ "Mass (Wet / Dry): %.0f / %.0f kg   |   Fuel: %.0f kg\n"
 			+ "Max Thrust: %.2f kN   |   Accel: %.2f → %.2f G\n"
 			+ "Turn Authority: %.1f rad/s²   |   Burn Time: %.1f s\n"
@@ -282,6 +283,7 @@ func _refresh_tier_details(tier_num: int) -> void:
 			stats["hull_name"],
 			stats["engine_name"], stats["isp"],
 			stats["rcs_name"],
+			stats["hms_name"], stats["transfer_rate_kw"],
 			stats["wet_mass"], stats["dry_mass"], stats["fuel_cap"],
 			stats["max_thrust_kn"], stats["accel_wet_g"], stats["accel_dry_g"],
 			stats["turn_wet_rad_s2"], stats["burn_time_s"],

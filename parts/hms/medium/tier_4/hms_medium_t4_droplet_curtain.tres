@@ -1,0 +1,15 @@
+[gd_resource type="Resource" script_class="HeatManagementPart" format=3]
+
+[ext_resource type="Script" path="res://parts/hms_part.gd" id="1_script"]
+
+[resource]
+script = ExtResource("1_script")
+part_name = "Vector Magnetic Droplet Curtain"
+tech_tier = 4
+size_class = 1
+mass_kg = 6.5
+description = "Tier 4 featherlight magnetic liquid-droplet radiator curtain with extreme T^4 rejection."
+heat_capacity_kj = 437.0
+max_radiative_cooling_kw = 92.4
+transfer_rate_kw = 222.0
+overburn_safety_interlock = true

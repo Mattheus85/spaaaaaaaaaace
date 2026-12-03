@@ -112,7 +112,7 @@ anchor_top = 1.0
 anchor_right = 1.0
 anchor_bottom = 1.0
 offset_left = -250.0
-offset_top = -182.0
+offset_top = -204.0
 offset_right = -20.0
 offset_bottom = -20.0
 grow_horizontal = 0
@@ -128,6 +128,7 @@ text = "L-Stick: Aim
 RT: Main Thruster
 A: Overburn
 LB: Stabilize
+B: Respawn
 Select: Restart
 Start: Menu"
 

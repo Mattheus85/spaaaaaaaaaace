@@ -15,6 +15,7 @@ extends Control
 enum RaceState {
 	COUNTDOWN_INITIAL,
 	COUNTDOWN_RESTART,
+	COUNTDOWN_RESPAWN,
 	RACING,
 	WRECKED,
 	FINISHED,
@@ -22,14 +23,17 @@ enum RaceState {
 
 @export var initial_countdown_seconds: float = 3.0
 @export var restart_countdown_seconds: float = 1.0
+@export var checkpoint_respawn_countdown_seconds: float = 1.5
 @export var go_banner_duration: float = 0.65
-@export var wreck_respawn_delay_seconds: float = 1.6
+## Number of backup drones per race (3 backups + 1 active = 4 total drones).
+@export var starting_backup_drones: int = 3
 
 var state: RaceState = RaceState.COUNTDOWN_INITIAL
 var race_time: float = 0.0
 var countdown_remaining: float = 3.0
 var next_gate_index: int = 0
 var total_checkpoints: int = 10
+var backup_drones: int = 3
 
 # In-memory session best times (zero disk writes):
 # Key: "%d_%d_T%d" % [track_type, seed, tech_tier] -> { "time": float, "ship_class": String }
@@ -39,7 +43,6 @@ var _ship: RigidBody2D = null
 var _track: Node = null
 var _go_banner_timer: float = 0.0
 var _split_flash_timer: float = 0.0
-var _wreck_respawn_timer: float = 0.0
 var _wreck_reason_text: String = ""
 var _last_finish_is_best: bool = false
 var is_paused: bool = false
@@ -50,6 +53,7 @@ var _timer_label: Label = null
 var _status_label: Label = null
 var _split_label: Label = null
 var _countdown_label: Label = null
+var _backup_drones_label: Label = null
 var _pause_panel: PanelContainer = null
 var _btn_pause_resume: Button = null
 var _btn_pause_telemetry: Button = null
@@ -88,6 +92,8 @@ func _bind_scene_nodes() -> void:
 	if _ship != null:
 		if _ship.has_signal("module_detached") and not _ship.module_detached.is_connected(_on_ship_module_detached):
 			_ship.module_detached.connect(_on_ship_module_detached)
+		if _ship.has_signal("module_overheated") and not _ship.module_overheated.is_connected(_on_ship_module_overheated):
+			_ship.module_overheated.connect(_on_ship_module_overheated)
 		if _ship.has_signal("ship_wrecked") and not _ship.ship_wrecked.is_connected(_on_ship_wrecked):
 			_ship.ship_wrecked.connect(_on_ship_wrecked)
 
@@ -114,9 +120,9 @@ func begin_race(is_restart: bool) -> void:
 
 	next_gate_index = 0
 	race_time = 0.0
+	backup_drones = maxi(starting_backup_drones, 0)
 	_go_banner_timer = 0.0
 	_split_flash_timer = 0.0
-	_wreck_respawn_timer = 0.0
 	_wreck_reason_text = ""
 	_last_finish_is_best = false
 
@@ -197,6 +203,12 @@ func _process(delta: float) -> void:
 		begin_race(true)
 		return
 
+	# Manual checkpoint respawn (`respawn` -> Controller B, button 1):
+	# Player may abandon current drone anytime while racing or wrecked if backups remain.
+	if state == RaceState.RACING or state == RaceState.WRECKED:
+		if InputMap.has_action("respawn") and Input.is_action_just_pressed("respawn"):
+			respawn_at_last_checkpoint()
+
 	if _go_banner_timer > 0.0:
 		_go_banner_timer = maxf(_go_banner_timer - delta, 0.0)
 	if _split_flash_timer > 0.0:
@@ -215,19 +227,63 @@ func _process(delta: float) -> void:
 					_ship.controls_locked = false
 					_ship.hold_at_start = false
 
+		RaceState.COUNTDOWN_RESPAWN:
+			# Race clock keeps running continuously through checkpoint respawns & camera swoop
+			race_time += delta
+			countdown_remaining -= delta
+			if countdown_remaining <= 0.0:
+				countdown_remaining = 0.0
+				state = RaceState.RACING
+				_go_banner_timer = go_banner_duration
+				if _ship != null:
+					_ship.controls_locked = false
+					_ship.hold_at_start = false
+
 		RaceState.RACING:
 			race_time += delta
 
 		RaceState.WRECKED:
-			_wreck_respawn_timer -= delta
-			if _wreck_respawn_timer <= 0.0:
-				begin_race(true)
-				return
+			# Never auto-respawn; race timer continues running until player manually respawns or restarts
+			race_time += delta
 
 		RaceState.FINISHED:
 			pass
 
 	_update_hud()
+
+
+func respawn_at_last_checkpoint() -> bool:
+	if backup_drones <= 0 or _ship == null or _track == null:
+		return false
+	if state != RaceState.RACING and state != RaceState.WRECKED:
+		return false
+
+	backup_drones -= 1
+	var swoop_s := maxf(checkpoint_respawn_countdown_seconds, 0.2)
+	var spawn_info: Dictionary = (
+		_track.get_checkpoint_spawn(next_gate_index)
+		if _track.has_method("get_checkpoint_spawn")
+		else {"position": _track.get_spawn_position(), "rotation": _track.get_spawn_rotation()}
+	)
+	var spawn_pos: Vector2 = spawn_info["position"]
+	var spawn_rot: float = float(spawn_info["rotation"])
+
+	if _ship.has_method("respawn_at_checkpoint"):
+		_ship.respawn_at_checkpoint(spawn_pos, spawn_rot, swoop_s)
+	else:
+		_ship.place_at_spawn(spawn_pos, spawn_rot, true, false, false)
+
+	_ship.controls_locked = true
+	_ship.hold_at_start = true
+	_wreck_reason_text = ""
+	_go_banner_timer = 0.0
+	_split_flash_timer = 0.0
+	if _split_label != null:
+		_split_label.text = ""
+	state = RaceState.COUNTDOWN_RESPAWN
+	countdown_remaining = swoop_s
+	_update_hud()
+	return true
 
 
 func _on_ship_module_detached(module_name: String, impact_g: float) -> void:
@@ -239,21 +295,36 @@ func _on_ship_module_detached(module_name: String, impact_g: float) -> void:
 	_split_flash_timer = 1.6
 
 
+func _on_ship_module_overheated(module_name: String, temp_c: float) -> void:
+	if state != RaceState.RACING or _split_label == null:
+		return
+	var pretty := module_name.to_upper()
+	_split_label.text = "%s MELTED! (%.0f°C)" % [pretty, temp_c]
+	_split_label.add_theme_color_override("font_color", Color(1.0, 0.32, 0.14, 1.0))
+	_split_flash_timer = 2.0
+
+
 func _on_ship_wrecked(reason: String, impact_g: float) -> void:
 	if state != RaceState.RACING:
 		return
 	state = RaceState.WRECKED
 	_wreck_reason_text = reason
-	_wreck_respawn_timer = maxf(wreck_respawn_delay_seconds, 0.5)
 	if _split_label != null:
-		_split_label.text = "IMPACT %.0f G — RESTARTING..." % impact_g
+		if impact_g > 0.01:
+			_split_label.text = "%s (%.0f G)" % [reason, impact_g]
+		elif reason == "PROPULSION LOST":
+			_split_label.text = "ALL PROPULSION DESTROYED"
+		else:
+			_split_label.text = "%s — THERMAL MELTDOWN" % reason
 		_split_label.add_theme_color_override("font_color", Color(1.0, 0.35, 0.28, 1.0))
-		_split_flash_timer = _wreck_respawn_timer
+		_split_flash_timer = 2.4
 	_update_hud()
 
 
 func _on_checkpoint_crossed(gate_index: int) -> void:
 	if state != RaceState.RACING:
+		return
+	if _ship != null and bool(_ship.is_wrecked):
 		return
 	if gate_index != next_gate_index:
 		return
@@ -431,13 +502,20 @@ func _update_hud() -> void:
 		)
 		_status_label.text = "%s   |   %s" % [cp_text, best_text]
 
+	if _backup_drones_label != null:
+		_backup_drones_label.text = "Backup Drones: %d" % backup_drones
+		if backup_drones > 0:
+			_backup_drones_label.add_theme_color_override("font_color", Color(0.84, 0.94, 1.0, 0.95))
+		else:
+			_backup_drones_label.add_theme_color_override("font_color", Color(0.55, 0.60, 0.66, 0.78))
+
 	if _countdown_label != null:
 		if state == RaceState.COUNTDOWN_INITIAL:
 			var digit := maxi(int(ceil(countdown_remaining)), 1)
 			_countdown_label.visible = true
 			_countdown_label.text = str(digit)
 			_countdown_label.add_theme_color_override("font_color", Color(1.0, 0.85, 0.25, 1.0))
-		elif state == RaceState.COUNTDOWN_RESTART:
+		elif state == RaceState.COUNTDOWN_RESTART or state == RaceState.COUNTDOWN_RESPAWN:
 			_countdown_label.visible = true
 			_countdown_label.text = "READY"
 			_countdown_label.add_theme_color_override("font_color", Color(1.0, 0.85, 0.25, 1.0))
@@ -553,6 +631,27 @@ func _build_ui() -> void:
 	_countdown_label.add_theme_constant_override("outline_size", 8)
 	_countdown_label.visible = false
 	add_child(_countdown_label)
+
+	# 3b. Bottom-Center Backup Drone Stock Readout directly above HeatGaugePanel
+	_backup_drones_label = Label.new()
+	_backup_drones_label.name = "BackupDronesLabel"
+	_backup_drones_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_backup_drones_label.anchor_left = 0.5
+	_backup_drones_label.anchor_right = 0.5
+	_backup_drones_label.anchor_top = 1.0
+	_backup_drones_label.anchor_bottom = 1.0
+	_backup_drones_label.offset_left = -200.0
+	_backup_drones_label.offset_right = 200.0
+	_backup_drones_label.offset_top = -96.0
+	_backup_drones_label.offset_bottom = -72.0
+	_backup_drones_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_backup_drones_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_backup_drones_label.add_theme_font_size_override("font_size", 16)
+	_backup_drones_label.add_theme_color_override("font_color", Color(0.84, 0.94, 1.0, 0.95))
+	_backup_drones_label.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.85))
+	_backup_drones_label.add_theme_constant_override("outline_size", 4)
+	_backup_drones_label.text = "Backup Drones: %d" % starting_backup_drones
+	add_child(_backup_drones_label)
 
 	# 4. Centered Pause Menu Overlay (Gamepad + Mouse navigable; active while SceneTree is paused)
 	_pause_panel = PanelContainer.new()

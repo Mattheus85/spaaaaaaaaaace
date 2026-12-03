@@ -1,6 +1,7 @@
 extends RigidBody2D
 
 signal module_detached(module_name: String, impact_g: float)
+signal module_overheated(module_name: String, temp_c: float)
 signal ship_wrecked(reason: String, impact_g: float)
 
 # Standard Earth gravity (m/s^2), used to convert Specific Impulse (I_sp in seconds)
@@ -12,6 +13,8 @@ const STANDARD_GRAVITY := 9.80665
 const MIN_TOTAL_MASS := 0.01
 const MIN_INERTIA := 0.01
 const ShipModuleScript = preload("res://ship_module.gd")
+const HeatManagementPartScript = preload("res://parts/hms_part.gd")
+const DebrisBodyScript = preload("res://debris_body.gd")
 
 # ---------------------------------------------------------------------------
 # Ship Loadout Presets (Small / Medium / Large)
@@ -39,6 +42,7 @@ const ShipModuleScript = preload("res://ship_module.gd")
 @export var installed_hull: HullPart
 @export var installed_thruster: ThrusterPart
 @export var installed_rcs: RCSPart
+@export var installed_hms: ShipPart
 @export var installed_aux_parts: Array[ShipPart] = []
 ## Shared propellant currently in the tank (kg), initialized from installed_hull.fuel_capacity_kg.
 @export var fuel_mass: float = 250.0
@@ -123,17 +127,21 @@ var is_overburning: bool = false
 var _current_heating_kw: float = 0.0
 var _current_cooling_kw: float = 0.0
 var _current_max_cooling_kw: float = 18.0
+var _current_transfer_rate_kw: float = 62.0
+var _hms_safety_interlock: bool = true
 
 const SIZE_KEYS: PackedStringArray = ["small", "medium", "large"]
 const HULL_TIER_SLUGS: PackedStringArray = ["steel", "titanium", "carbon", "exotic"]
 const ENGINE_TIER_SLUGS: PackedStringArray = ["chemical", "ntr", "fusion", "exotic"]
 const RCS_TIER_SLUGS: PackedStringArray = ["hydrazine", "resistojet", "plasma", "exotic"]
+const HMS_TIER_SLUGS: PackedStringArray = ["pumped_panels", "titanium_pipes", "carbon_fins", "droplet_curtain"]
 
 var _active_ship_name: String = "Custom"
 var _active_size_index: int = 0
 var _hull_tier: int = 1
 var _engine_tier: int = 1
 var _rcs_tier: int = 1
+var _hms_tier: int = 1
 var _loaded_hull_scene: PackedScene = null
 var _initial_fuel_mass: float = 0.0
 var _dry_mass: float = 0.0
@@ -176,6 +184,11 @@ var _ccd_hold_frames: int = 0
 var _pending_detach_ids: Dictionary = {}
 var _spawned_debris: Array[RigidBody2D] = []
 var _debris_exception_timers: Array[Dictionary] = []
+var _default_collision_layer: int = 1
+var _default_collision_mask: int = 1
+var _wreck_drifting_z: bool = false
+var _wreck_z_depth: float = 1.0
+var _wreck_z_vel: float = 0.0
 
 # Discovered RCS nozzles in ship-local space. Each entry stores:
 #   "node": Node2D, "name": String, "pos_px": Vector2, "pos_m": Vector2,
@@ -189,6 +202,8 @@ var _rcs_nozzles: Array[Dictionary] = []
 
 
 func _ready() -> void:
+	_default_collision_layer = collision_layer
+	_default_collision_mask = collision_mask
 	contact_monitor = true
 	max_contacts_reported = 8
 	var gs := get_node_or_null("/root/GameState")
@@ -204,7 +219,8 @@ func _ready() -> void:
 		_hull_tier = init_tier
 		_engine_tier = init_tier
 		_rcs_tier = init_tier
-		equip_size_and_tiers(_active_size_index, _hull_tier, _engine_tier, _rcs_tier)
+		_hms_tier = init_tier
+		equip_size_and_tiers(_active_size_index, _hull_tier, _engine_tier, _rcs_tier, _hms_tier)
 		return
 
 	_active_size_index = clampi(starting_ship, 0, 2)
@@ -212,6 +228,7 @@ func _ready() -> void:
 	_hull_tier = init_tier
 	_engine_tier = init_tier
 	_rcs_tier = init_tier
+	_hms_tier = init_tier
 
 	# If custom parts were already dragged onto PlayerShip in the Inspector, keep them;
 	# otherwise load the selected starting ship size and tech tier.
@@ -223,7 +240,7 @@ func _ready() -> void:
 		_rebuild_hull_visuals()
 		_refresh_all_stats()
 	else:
-		equip_size_and_tiers(_active_size_index, _hull_tier, _engine_tier, _rcs_tier)
+		equip_size_and_tiers(_active_size_index, _hull_tier, _engine_tier, _rcs_tier, _hms_tier)
 
 
 func _on_telemetry_visibility_changed(is_visible: bool) -> void:
@@ -245,6 +262,8 @@ func _sync_indices_from_installed_parts() -> void:
 		_engine_tier = clampi(installed_thruster.tech_tier, 1, 4)
 	if installed_rcs != null:
 		_rcs_tier = clampi(installed_rcs.tech_tier, 1, 4)
+	if installed_hms != null:
+		_hms_tier = clampi(installed_hms.tech_tier, 1, 4)
 
 
 func _load_hull_part(size_index: int, tier: int) -> HullPart:
@@ -268,6 +287,13 @@ func _load_rcs_part(size_index: int, tier: int) -> RCSPart:
 	return load(path) as RCSPart
 
 
+func _load_hms_part(size_index: int, tier: int) -> ShipPart:
+	var s_key := SIZE_KEYS[clampi(size_index, 0, 2)]
+	var t := clampi(tier, 1, 4)
+	var path := "res://parts/hms/%s/tier_%d/hms_%s_t%d_%s.tres" % [s_key, t, s_key, t, HMS_TIER_SLUGS[t - 1]]
+	return load(path) as ShipPart
+
+
 func equip_ship(data: ShipData) -> void:
 	if data == null:
 		return
@@ -276,6 +302,7 @@ func equip_ship(data: ShipData) -> void:
 	installed_hull = data.hull
 	installed_thruster = data.thruster
 	installed_rcs = data.rcs
+	installed_hms = data.hms
 	installed_aux_parts = data.aux_parts.duplicate()
 	_sync_indices_from_installed_parts()
 
@@ -288,14 +315,17 @@ func equip_ship(data: ShipData) -> void:
 
 func equip_size_and_tier(size_index: int, tier: int) -> void:
 	var t := clampi(tier, 1, 4)
-	equip_size_and_tiers(size_index, t, t, t)
+	equip_size_and_tiers(size_index, t, t, t, t)
 
 
-func equip_size_and_tiers(size_index: int, hull_tier: int, engine_tier: int, rcs_tier: int) -> void:
+func equip_size_and_tiers(
+	size_index: int, hull_tier: int, engine_tier: int, rcs_tier: int, hms_tier: int = -1
+) -> void:
 	_active_size_index = clampi(size_index, 0, 2)
 	_hull_tier = clampi(hull_tier, 1, 4)
 	_engine_tier = clampi(engine_tier, 1, 4)
 	_rcs_tier = clampi(rcs_tier, 1, 4)
+	_hms_tier = clampi(hms_tier if hms_tier > 0 else _hull_tier, 1, 4)
 
 	var base_preset: ShipData = ship_small
 	match _active_size_index:
@@ -309,11 +339,13 @@ func equip_size_and_tiers(size_index: int, hull_tier: int, engine_tier: int, rcs
 	var hull_res := _load_hull_part(_active_size_index, _hull_tier)
 	var eng_res := _load_thruster_part(_active_size_index, _engine_tier)
 	var rcs_res := _load_rcs_part(_active_size_index, _rcs_tier)
+	var hms_res := _load_hms_part(_active_size_index, _hms_tier)
 
 	_active_ship_name = base_preset.ship_name if base_preset != null else SIZE_KEYS[_active_size_index].capitalize()
 	installed_hull = hull_res if hull_res != null else (base_preset.hull if base_preset != null else null)
 	installed_thruster = eng_res if eng_res != null else (base_preset.thruster if base_preset != null else null)
 	installed_rcs = rcs_res if rcs_res != null else (base_preset.rcs if base_preset != null else null)
+	installed_hms = hms_res if hms_res != null else (base_preset.hms if base_preset != null else null)
 	installed_aux_parts = base_preset.aux_parts.duplicate() if base_preset != null else []
 
 	_initial_fuel_mass = maxf(installed_hull.fuel_capacity_kg, 0.0) if installed_hull != null else 0.0
@@ -325,7 +357,7 @@ func equip_size_and_tiers(size_index: int, hull_tier: int, engine_tier: int, rcs
 
 func cycle_ship_size() -> void:
 	var next_size := (_active_size_index + 1) % 3
-	equip_size_and_tiers(next_size, _hull_tier, _engine_tier, _rcs_tier)
+	equip_size_and_tiers(next_size, _hull_tier, _engine_tier, _rcs_tier, _hms_tier)
 
 
 func cycle_hull_tier() -> void:
@@ -349,6 +381,13 @@ func cycle_rcs_tier() -> void:
 		install_rcs(next_rcs)
 
 
+func cycle_hms_tier() -> void:
+	_hms_tier = (_hms_tier % 4) + 1
+	var next_hms := _load_hms_part(_active_size_index, _hms_tier)
+	if next_hms != null:
+		install_hms(next_hms)
+
+
 func install_hull(part: HullPart, refill_fuel: bool = true) -> void:
 	installed_hull = part
 	if installed_hull != null:
@@ -368,6 +407,13 @@ func install_thruster(part: ThrusterPart) -> void:
 
 func install_rcs(part: RCSPart) -> void:
 	installed_rcs = part
+	_refresh_all_stats()
+
+
+func install_hms(part: ShipPart) -> void:
+	installed_hms = part
+	if installed_hms != null:
+		_hms_tier = clampi(installed_hms.tech_tier, 1, 4)
 	_refresh_all_stats()
 
 
@@ -409,7 +455,13 @@ func get_flip_and_burn_projection() -> Dictionary:
 	}
 
 
-func place_at_spawn(world_pos: Vector2, world_rot: float, refill_fuel: bool = true) -> void:
+func place_at_spawn(
+	world_pos: Vector2,
+	world_rot: float,
+	refill_fuel: bool = true,
+	clear_existing_debris: bool = true,
+	snap_camera: bool = true
+) -> void:
 	linear_velocity = Vector2.ZERO
 	angular_velocity = 0.0
 	global_position = world_pos
@@ -423,7 +475,14 @@ func place_at_spawn(world_pos: Vector2, world_rot: float, refill_fuel: bool = tr
 	PhysicsServer2D.body_set_state(get_rid(), PhysicsServer2D.BODY_STATE_LINEAR_VELOCITY, Vector2.ZERO)
 	PhysicsServer2D.body_set_state(get_rid(), PhysicsServer2D.BODY_STATE_ANGULAR_VELOCITY, 0.0)
 	if refill_fuel:
-		clear_debris()
+		if clear_existing_debris:
+			clear_debris()
+		collision_layer = _default_collision_layer
+		collision_mask = _default_collision_mask
+		contact_monitor = true
+		_wreck_drifting_z = false
+		_wreck_z_depth = 1.0
+		_wreck_z_vel = 0.0
 		is_wrecked = false
 		_last_impact_g = 0.0
 		_has_prev_velocity = false
@@ -435,15 +494,179 @@ func place_at_spawn(world_pos: Vector2, world_rot: float, refill_fuel: bool = tr
 		current_heat_kj = 0.0
 		overburn_locked_out = false
 		is_overburning = false
-		if _hull_damaged:
-			_rebuild_hull_visuals()
+		if _hull_damaged or _active_hull_node == null:
+			_rebuild_hull_visuals(clear_existing_debris)
 			_refresh_all_stats()
 		else:
+			if _active_hull_node != null:
+				_active_hull_node.scale = Vector2.ONE
+				_active_hull_node.modulate = Color.WHITE
+				_active_hull_node.z_index = 0
+			_reset_module_thermals()
 			_recalculate_mass_and_inertia()
-	var cam := get_node_or_null("Camera2D")
-	if cam != null and cam.has_method("reset_snap"):
-		cam.reset_snap()
+			_recalculate_propulsion()
+	if snap_camera:
+		var cam := get_node_or_null("Camera2D")
+		if cam != null and cam.has_method("reset_snap"):
+			cam.reset_snap()
 	_update_telemetry()
+
+
+func respawn_at_checkpoint(world_pos: Vector2, world_rot: float, swoop_duration_s: float = 1.0) -> void:
+	var cam := get_node_or_null("Camera2D")
+	var from_world := global_position
+	var from_zoom := 1.0
+	if cam != null:
+		if cam.has_method("get_camera_world_center"):
+			from_world = cam.get_camera_world_center()
+		from_zoom = cam.zoom.x
+
+	abandon_current_drone_as_derelict()
+	place_at_spawn(world_pos, world_rot, true, false, false)
+
+	if cam != null and cam.has_method("start_respawn_swoop"):
+		cam.start_respawn_swoop(from_world, from_zoom, swoop_duration_s)
+
+
+func _register_spawned_debris(piece: RigidBody2D) -> void:
+	if is_instance_valid(piece) and not _spawned_debris.has(piece):
+		_spawned_debris.append(piece)
+
+
+func abandon_current_drone_as_derelict() -> RigidBody2D:
+	if _active_hull_node == null or not is_instance_valid(_active_hull_node):
+		return null
+	if _modular_parts.is_empty():
+		return null
+
+	var parent_node := get_parent()
+	if parent_node == null:
+		return null
+
+	var ppm := maxf(pixels_per_meter, 0.001)
+	var derelict := RigidBody2D.new()
+	derelict.set_script(DebrisBodyScript)
+	derelict.name = "DerelictDrone"
+	derelict.pixels_per_meter = pixels_per_meter
+	derelict.impact_pulse_duration_s = impact_pulse_duration_s
+	derelict.tier_strength_multiplier = _get_hull_tier_strength_multiplier()
+	derelict.debris_restitution = debris_restitution
+	derelict.debris_friction = debris_friction
+	derelict.spawn_callback = _register_spawned_debris
+	derelict.mass = maxf(mass, 0.5)
+	derelict.inertia = maxf(_inertia_si, 0.02) * ppm * ppm
+	derelict.center_of_mass_mode = center_of_mass_mode
+	derelict.center_of_mass = center_of_mass
+	derelict.global_position = global_position
+	derelict.global_rotation = global_rotation
+	derelict.linear_velocity = linear_velocity
+	derelict.angular_velocity = angular_velocity
+
+	var vroot: Node2D = derelict.ensure_visual_root()
+	var hull_node := _active_hull_node
+	_active_hull_node = null
+	_hide_visual_effects_recursive(hull_node)
+	hull_node.scale = Vector2.ONE
+	hull_node.modulate = Color.WHITE
+	hull_node.z_index = 0
+	remove_child(hull_node)
+	hull_node.owner = null
+	vroot.add_child(hull_node)
+
+	# Transfer every surviving module collider & structural properties onto the derelict body
+	var derelict_entries: Array[Dictionary] = []
+	var col_map: Dictionary = {}
+	for entry in _modular_parts:
+		var part_node: Node2D = entry["node"]
+		var col_poly: Node2D = entry.get("collider", null)
+		if not is_instance_valid(part_node):
+			continue
+		var props := _compute_module_mass_and_inertia(entry)
+		if is_instance_valid(col_poly):
+			if col_poly.get_parent() == self:
+				remove_child(col_poly)
+			col_poly.owner = null
+			derelict.add_child(col_poly)
+		var d_entry := {
+			"node": part_node,
+			"collider": col_poly,
+			"name": String(entry["name"]),
+			"role": int(entry["role"]),
+			"mass": float(props["mass"]),
+			"inertia": float(props["inertia"]),
+			"com_local_m": props["com_ship_m"] as Vector2,
+			"shear_g_limit": float(entry["shear_g_limit"]),
+			"axial_strength_multiplier": float(entry["axial_strength_multiplier"]),
+			"axis_local": entry["axis_local"] as Vector2,
+		}
+		derelict_entries.append(d_entry)
+		if is_instance_valid(col_poly):
+			col_map[col_poly] = d_entry
+
+	derelict.modular_entries = derelict_entries
+	derelict.collider_to_entry = col_map
+
+	# Clear PlayerShip references to the handed-off hull so place_at_spawn builds a fresh drone
+	_active_collisions.clear()
+	_part_collider_map.clear()
+	_modular_parts.clear()
+	_rcs_nozzles.clear()
+	_exhaust_sprite = null
+	_hull_damaged = true
+
+	var was_drifting_z := _wreck_drifting_z
+	var saved_z_depth := _wreck_z_depth
+	var saved_z_vel := _wreck_z_vel
+
+	parent_node.add_child(derelict)
+	_register_spawned_debris(derelict)
+
+	if was_drifting_z:
+		derelict.z_depth = saved_z_depth
+		derelict.enter_z_drift(0.0, saved_z_vel)
+	else:
+		add_collision_exception_with(derelict)
+		_debris_exception_timers.append({"body": derelict, "time": 0.15})
+
+	return derelict
+
+
+func _enter_wreck_z_drift(impact_speed_m_s: float = 6.0) -> void:
+	if _wreck_drifting_z:
+		return
+	_wreck_drifting_z = true
+	_wreck_z_depth = 1.0
+	var speed_boost := clampf(impact_speed_m_s * 0.006, 0.0, 0.10)
+	if randf() < 0.5:
+		_wreck_z_vel = -(randf_range(0.06, 0.20) + speed_boost * 0.7)
+	else:
+		_wreck_z_vel = randf_range(0.07, 0.24) + speed_boost
+	collision_layer = 0
+	collision_mask = 0
+	contact_monitor = false
+	if _active_hull_node != null and is_instance_valid(_active_hull_node):
+		_active_hull_node.z_index = 10 if _wreck_z_vel < 0.0 else -5
+
+
+func _step_wreck_z_drift(delta: float) -> void:
+	if not _wreck_drifting_z:
+		return
+	_wreck_z_depth = clampf(_wreck_z_depth + _wreck_z_vel * delta, 0.14, 7.0)
+	if _active_hull_node != null and is_instance_valid(_active_hull_node):
+		var persp := clampf(1.0 / maxf(_wreck_z_depth, 0.14), 0.12, 4.5)
+		_active_hull_node.scale = Vector2(persp, persp)
+		if _wreck_z_depth >= 1.0:
+			var depth_t := clampf((_wreck_z_depth - 1.0) / 3.5, 0.0, 1.0)
+			var fade_a := clampf(1.0 - maxf(_wreck_z_depth - 4.5, 0.0) / 2.5, 0.0, 1.0)
+			_active_hull_node.modulate = Color(
+				lerpf(1.0, 0.52, depth_t),
+				lerpf(1.0, 0.58, depth_t),
+				lerpf(1.0, 0.70, depth_t),
+				fade_a
+			)
+		else:
+			var fade_a := clampf((_wreck_z_depth - 0.14) / maxf(0.42 - 0.14, 0.05), 0.0, 1.0)
+			_active_hull_node.modulate = Color(1.0, 1.0, 1.0, fade_a)
 
 
 func get_heat_fraction() -> float:
@@ -603,8 +826,9 @@ func _get_hull_tier_strength_multiplier() -> float:
 	return 1.0
 
 
-func _rebuild_hull_visuals() -> void:
-	clear_debris()
+func _rebuild_hull_visuals(clear_existing_debris: bool = true) -> void:
+	if clear_existing_debris:
+		clear_debris()
 	_pending_detach_ids.clear()
 	_hull_damaged = false
 	_has_main_engine = true
@@ -687,21 +911,41 @@ func _rebuild_hull_visuals() -> void:
 				var weight: float
 				var shear_limit := 11.0
 				var axial_mult := 2.2
+				var base_temp_c := 20.0
+				var max_temp_c := 400.0
+				var spec_heat := 0.045
+				var idle_heat_kw := 0.0
+				var tap_frac := 0.50
 				if part_node is ShipModuleScript:
 					weight = maxf(float(part_node.hull_mass_weight), 0.0)
 					shear_limit = maxf(float(part_node.shear_g_limit), 1.0)
 					axial_mult = maxf(float(part_node.axial_strength_multiplier), 1.0)
+					base_temp_c = float(part_node.baseline_temp_c)
+					max_temp_c = maxf(float(part_node.max_temp_c), base_temp_c + 10.0)
+					spec_heat = maxf(float(part_node.specific_heat_kj_per_kg_c), 0.005)
+					idle_heat_kw = maxf(float(part_node.natural_idle_heat_kw), 0.0)
+					tap_frac = clampf(float(part_node.hms_tap_fraction), 0.0, 1.0)
 				else:
 					weight = 0.0 if role == ShipModuleScript.ModuleRole.MAIN_ENGINE else maxf(float(props["area_m2"]), 0.001)
 					if role == ShipModuleScript.ModuleRole.FUEL_TANK:
 						shear_limit = 32.0
 						axial_mult = 1.0
+						max_temp_c = 220.0
+						spec_heat = 0.055
+						tap_frac = 0.50
 					elif role == ShipModuleScript.ModuleRole.TRANSMITTER:
 						shear_limit = 22.0
 						axial_mult = 1.5
+						max_temp_c = 100.0
+						spec_heat = 0.055
+						idle_heat_kw = 0.2
+						tap_frac = 0.35
 					elif role == ShipModuleScript.ModuleRole.MAIN_ENGINE:
 						shear_limit = 17.0
 						axial_mult = 1.8
+						max_temp_c = 600.0
+						spec_heat = 0.056
+						tap_frac = 1.0
 
 				var part_xform := _get_transform_relative_to_ship(part_node)
 				var axis_local := part_xform.basis_xform(Vector2.UP).normalized()
@@ -709,6 +953,8 @@ func _rebuild_hull_visuals() -> void:
 				_modular_parts.append({
 					"node": part_node,
 					"collider": col_poly,
+					"shape": shape_poly,
+					"base_shape_color": shape_poly.color,
 					"name": String(part_node.name),
 					"role": role,
 					"hull_mass_weight": weight,
@@ -718,6 +964,15 @@ func _rebuild_hull_visuals() -> void:
 					"area_m2": float(props["area_m2"]),
 					"centroid_m": props["centroid_m"] as Vector2,
 					"i_cm_per_kg": float(props["i_cm_per_kg"]),
+					"baseline_temp_c": base_temp_c,
+					"max_temp_c": max_temp_c,
+					"specific_heat_kj_per_kg_c": spec_heat,
+					"natural_idle_heat_kw": idle_heat_kw,
+					"hms_tap_fraction": tap_frac,
+					"temp_c": base_temp_c,
+					"internal_heat_kw": 0.0,
+					"external_heat_kw": 0.0,
+					"melted": false,
 				})
 				_initial_total_hull_weight += weight
 
@@ -763,6 +1018,11 @@ func _validate_installed_part_sizes() -> void:
 			"RCS %s (%s) > %s hull"
 			% [installed_rcs.part_name, ShipPart.size_class_name(installed_rcs.size_class), hull_label]
 		)
+	if installed_hms != null and not installed_hms.fits_hull_size(hull_size):
+		_size_warnings.append(
+			"HMS %s (%s) > %s hull"
+			% [installed_hms.part_name, ShipPart.size_class_name(installed_hms.size_class), hull_label]
+		)
 	for aux in installed_aux_parts:
 		if aux != null and not aux.fits_hull_size(hull_size):
 			_size_warnings.append(
@@ -795,6 +1055,8 @@ func _get_ship_parts() -> Array[Dictionary]:
 		parts.append({"name": "thruster", "mass": maxf(installed_thruster.mass_kg, 0.0), "radius_m": r})
 	if installed_rcs != null:
 		parts.append({"name": "rcs", "mass": maxf(installed_rcs.mass_kg, 0.0), "radius_m": r})
+	if installed_hms != null:
+		parts.append({"name": "hms", "mass": maxf(installed_hms.mass_kg, 0.0), "radius_m": r})
 	for i in installed_aux_parts.size():
 		var aux := installed_aux_parts[i]
 		if aux != null:
@@ -878,6 +1140,18 @@ func _recalculate_mass_and_inertia() -> void:
 			elif not _hull_damaged:
 				dry += rcs_mass_kg
 				mass_elements.append({"mass": rcs_mass_kg, "pos_m": Vector2.ZERO, "i_cm_per_kg": 0.0})
+
+		# Distribute installed HMS symmetrically across AuxMount* markers (paired radiator panels/bus)
+		if installed_hms != null:
+			var hms_kg := maxf(installed_hms.mass_kg, 0.0)
+			if hms_kg > 0.0:
+				dry += hms_kg
+				if not _aux_mount_positions_m.is_empty():
+					var per_mount_hms := hms_kg / float(_aux_mount_positions_m.size())
+					for mount_pos_m in _aux_mount_positions_m:
+						mass_elements.append({"mass": per_mount_hms, "pos_m": mount_pos_m, "i_cm_per_kg": 0.0})
+				else:
+					mass_elements.append({"mass": hms_kg, "pos_m": Vector2.ZERO, "i_cm_per_kg": 0.0})
 
 		# Distribute each installed aux part symmetrically across AuxMount* markers
 		# (e.g., paired port/starboard mounts) so symmetric gear stays balanced in CoM
@@ -1011,13 +1285,19 @@ func _recalculate_propulsion() -> void:
 			_current_rcs_torque = _max_rcs_cw_torque
 			_current_rcs_linear_force = 2.0 * _current_rcs_nozzle_thrust_n
 
-	if installed_hull != null:
-		heat_capacity_kj = maxf(installed_hull.heat_capacity_kj, 1.0)
-		_current_max_cooling_kw = maxf(installed_hull.max_radiative_cooling_kw, 0.0)
+	if installed_hms != null and installed_hms is HeatManagementPartScript:
+		heat_capacity_kj = maxf(float(installed_hms.heat_capacity_kj), 1.0)
+		_current_max_cooling_kw = maxf(float(installed_hms.max_radiative_cooling_kw), 0.0)
+		_current_transfer_rate_kw = maxf(float(installed_hms.transfer_rate_kw), 0.0)
+		_hms_safety_interlock = bool(installed_hms.overburn_safety_interlock)
 	else:
-		heat_capacity_kj = 100.0
-		_current_max_cooling_kw = 18.0
-	current_heat_kj = clampf(current_heat_kj, 0.0, heat_capacity_kj)
+		# Flying naked (no HMS): zero main thermal bus, zero active transfer pipe, no safety interlock
+		heat_capacity_kj = 0.0
+		_current_max_cooling_kw = 0.0
+		_current_transfer_rate_kw = 0.0
+		_hms_safety_interlock = false
+		overburn_locked_out = false
+	current_heat_kj = clampf(current_heat_kj, 0.0, heat_capacity_kj) if heat_capacity_kj > 0.001 else 0.0
 
 
 func _find_modular_part_entry(part_node: Node2D) -> Dictionary:
@@ -1087,7 +1367,7 @@ func _integrate_forces(state: PhysicsDirectBodyState2D) -> void:
 		return
 
 	var contact_count := state.get_contact_count()
-	if contact_count > 0 and destruction_enabled and not is_wrecked and not _modular_parts.is_empty():
+	if contact_count > 0 and destruction_enabled and not _wreck_drifting_z and not _modular_parts.is_empty():
 		var ppm := maxf(pixels_per_meter, 0.001)
 		var pulse_s := maxf(impact_pulse_duration_s, 0.005)
 		var tier_mult := _get_hull_tier_strength_multiplier()
@@ -1097,6 +1377,7 @@ func _integrate_forces(state: PhysicsDirectBodyState2D) -> void:
 		# Aggregate strongest contact per hit modular part
 		var part_hits: Dictionary = {}
 		var fuel_tank_contacted := false
+		var max_close_speed_m_s := 0.0
 
 		for i in contact_count:
 			var local_shape_idx := state.get_contact_local_shape(i)
@@ -1123,6 +1404,7 @@ func _integrate_forces(state: PhysicsDirectBodyState2D) -> void:
 			var v_other_contact: Vector2 = state.get_contact_collider_velocity_at_position(i)
 			var v_rel_px := v_self_contact - v_other_contact
 			var v_close_m_s := maxf(-v_rel_px.dot(push_normal), 0.0) / ppm
+			max_close_speed_m_s = maxf(max_close_speed_m_s, v_close_m_s)
 
 			# Reduced-mass factor: walls=1.0, tiny debris=~0.04, heavier ships=m_other/(m_self+m_other)
 			var mass_factor := 1.0
@@ -1209,13 +1491,15 @@ func _integrate_forces(state: PhysicsDirectBodyState2D) -> void:
 			call_deferred("_execute_detach_module", {
 				"part_node": part_node,
 				"impact_g": impact_g,
+				"impact_speed_m_s": max_close_speed_m_s,
+				"enter_z_immediately": true,
 				"mass": m_part,
 				"inertia": i_part,
 				"com_ship_m": props["com_ship_m"],
 				"v_debris_px": v_debris_px,
 				"w_debris": w_debris,
 				"push_normal": push_normal,
-				"emit_signal": true,
+				"emit_signal": not is_wrecked,
 			})
 
 			if role == ShipModuleScript.ModuleRole.FUEL_TANK:
@@ -1243,10 +1527,17 @@ func _integrate_forces(state: PhysicsDirectBodyState2D) -> void:
 			fatal_reason = "SIGNAL LOST"
 			fatal_g = whole_ship_g
 
-		if not fatal_reason.is_empty():
+		if is_wrecked:
+			# Already-uncontrollable drone (e.g. mid-flight thermal meltdown) just had its first impact:
+			# shatter on tank rupture or immediately drift away onto the Z-axis!
+			if fatal_reason == "HULL RUPTURE":
+				call_deferred("_execute_fatal_wreck", "HULL RUPTURE", fatal_g, state.linear_velocity, state.angular_velocity, false)
+			else:
+				call_deferred("_enter_wreck_z_drift", max_close_speed_m_s)
+		elif not fatal_reason.is_empty():
 			is_wrecked = true
 			controls_locked = true
-			call_deferred("_execute_fatal_wreck", fatal_reason, fatal_g, state.linear_velocity, state.angular_velocity)
+			call_deferred("_execute_fatal_wreck", fatal_reason, fatal_g, state.linear_velocity, state.angular_velocity, true)
 
 		_ccd_hold_frames = 0
 		_prev_linear_velocity = state.linear_velocity
@@ -1332,11 +1623,13 @@ func _execute_detach_module(info: Dictionary) -> void:
 	var push_normal: Vector2 = info["push_normal"]
 
 	var debris := RigidBody2D.new()
+	debris.set_script(DebrisBodyScript)
 	debris.name = "%sDebris" % mod_name
-	debris.gravity_scale = 0.0
-	debris.linear_damp = 0.0
-	debris.angular_damp = 0.0
-	debris.continuous_cd = RigidBody2D.CCD_MODE_CAST_RAY
+	debris.pixels_per_meter = pixels_per_meter
+	debris.impact_pulse_duration_s = impact_pulse_duration_s
+	debris.tier_strength_multiplier = _get_hull_tier_strength_multiplier()
+	debris.debris_restitution = debris_restitution
+	debris.debris_friction = debris_friction
 	debris.mass = maxf(float(info["mass"]), 0.5)
 	debris.inertia = maxf(float(info["inertia"]), 0.02) * ppm * ppm
 
@@ -1352,12 +1645,13 @@ func _execute_detach_module(info: Dictionary) -> void:
 	debris.linear_velocity = info["v_debris_px"]
 	debris.angular_velocity = float(info["w_debris"])
 
-	# Reparent visual module onto the debris body and shut off plumes/exhaust
+	# Reparent visual module onto the debris body's VisualRoot and shut off plumes/exhaust
+	var vroot: Node2D = debris.ensure_visual_root()
 	part_node.get_parent().remove_child(part_node)
 	part_node.owner = null
 	part_node.transform = Transform2D.IDENTITY
 	_hide_visual_effects_recursive(part_node)
-	debris.add_child(part_node)
+	vroot.add_child(part_node)
 
 	if shape_poly != null and shape_poly.polygon.size() >= 3:
 		var debris_col := CollisionPolygon2D.new()
@@ -1369,12 +1663,18 @@ func _execute_detach_module(info: Dictionary) -> void:
 		debris_col.polygon = pts
 		debris.add_child(debris_col)
 
+	var enter_z_now := bool(info.get("enter_z_immediately", false))
+	var impact_spd := float(info.get("impact_speed_m_s", 6.0))
+
 	var parent_node := get_parent()
 	if parent_node != null:
 		parent_node.add_child(debris)
-		_spawned_debris.append(debris)
-		add_collision_exception_with(debris)
-		_debris_exception_timers.append({"body": debris, "time": 0.15})
+		_register_spawned_debris(debris)
+		if enter_z_now:
+			debris.enter_z_drift(impact_spd)
+		else:
+			add_collision_exception_with(debris)
+			_debris_exception_timers.append({"body": debris, "time": 0.15})
 	else:
 		debris.queue_free()
 
@@ -1384,12 +1684,26 @@ func _execute_detach_module(info: Dictionary) -> void:
 	if bool(info.get("emit_signal", true)):
 		module_detached.emit(mod_name, float(info["impact_g"]))
 
+	# 6) If all engines AND all RCS nozzles are now gone, drone is uncontrollable -> derelict/wreck!
+	if not is_wrecked and not _has_main_engine and _rcs_nozzles.is_empty():
+		is_wrecked = true
+		controls_locked = true
+		_execute_fatal_wreck("PROPULSION LOST", float(info["impact_g"]), linear_velocity, angular_velocity, true)
 
-func _execute_fatal_wreck(reason: String, impact_g: float, ship_vel_px: Vector2, ship_ang_vel: float) -> void:
+
+func _execute_fatal_wreck(
+	reason: String,
+	impact_g: float,
+	ship_vel_px: Vector2,
+	ship_ang_vel: float,
+	emit_wreck_signal: bool = true
+) -> void:
 	_update_exhaust_visual(0.0, false)
 	var empty_throttles := PackedFloat32Array()
 	empty_throttles.resize(_rcs_nozzles.size())
 	_update_rcs_visuals(empty_throttles, 0.0)
+
+	var from_impact := impact_g > 0.01
 
 	# On core Hull Rupture, scatter every remaining attached module along its true rigid-body tangent
 	if reason == "HULL RUPTURE":
@@ -1408,6 +1722,8 @@ func _execute_fatal_wreck(reason: String, impact_g: float, ship_vel_px: Vector2,
 			_execute_detach_module({
 				"part_node": part_node,
 				"impact_g": impact_g,
+				"impact_speed_m_s": maxf(ship_vel_px.length() / ppm, 6.0),
+				"enter_z_immediately": from_impact,
 				"mass": props["mass"],
 				"inertia": props["inertia"],
 				"com_ship_m": props["com_ship_m"],
@@ -1416,8 +1732,17 @@ func _execute_fatal_wreck(reason: String, impact_g: float, ship_vel_px: Vector2,
 				"push_normal": out_dir,
 				"emit_signal": false,
 			})
+		# Empty camera anchor never collides once shattered
+		collision_layer = 0
+		collision_mask = 0
+		contact_monitor = false
+	elif from_impact:
+		# Killed by an impact (e.g. SIGNAL LOST or last propulsion sheared on wall):
+		# that impact was its bounce -> immediately drift off-plane along the Z-axis!
+		_enter_wreck_z_drift(maxf(ship_vel_px.length() / maxf(pixels_per_meter, 0.001), 6.0))
 
-	ship_wrecked.emit(reason, impact_g)
+	if emit_wreck_signal:
+		ship_wrecked.emit(reason, impact_g)
 
 
 func _physics_process(delta: float) -> void:
@@ -1443,17 +1768,18 @@ func _physics_process(delta: float) -> void:
 			cycle_rcs_tier()
 
 		if InputMap.has_action("swap_ship_small") and Input.is_action_just_pressed("swap_ship_small"):
-			equip_size_and_tiers(0, _hull_tier, _engine_tier, _rcs_tier)
+			equip_size_and_tiers(0, _hull_tier, _engine_tier, _rcs_tier, _hms_tier)
 		elif InputMap.has_action("swap_ship_medium") and Input.is_action_just_pressed("swap_ship_medium"):
-			equip_size_and_tiers(1, _hull_tier, _engine_tier, _rcs_tier)
+			equip_size_and_tiers(1, _hull_tier, _engine_tier, _rcs_tier, _hms_tier)
 		elif InputMap.has_action("swap_ship_large") and Input.is_action_just_pressed("swap_ship_large"):
-			equip_size_and_tiers(2, _hull_tier, _engine_tier, _rcs_tier)
+			equip_size_and_tiers(2, _hull_tier, _engine_tier, _rcs_tier, _hms_tier)
 
 		if InputMap.has_action("reset_fuel") and Input.is_action_just_pressed("reset_fuel"):
 			fuel_mass = _initial_fuel_mass
 			current_heat_kj = 0.0
 			overburn_locked_out = false
 			is_overburning = false
+			_reset_module_thermals()
 
 	if Input.is_action_just_pressed("toggle_rotational_stabilization"):
 		rotational_stabilize = not rotational_stabilize
@@ -1656,22 +1982,370 @@ func _physics_process(delta: float) -> void:
 		# Immediately reflect burned fuel in mass & inertia for this frame's telemetry
 		_recalculate_mass_and_inertia()
 
-	# Continuous Stefan-Boltzmann radiative cooling + Overburn heat input
+	# 4-Stage Isolated Modular Thermal Solver + Closed-Form Equal-TTO Redistribution
 	is_overburning = overburn_active and overburn_burn_fraction > 0.01
-	var engine_ob_heat_kw := installed_thruster.overburn_heat_kw if installed_thruster != null else 44.0
-	_current_heating_kw = engine_ob_heat_kw * overburn_burn_fraction if is_overburning else 0.0
-	_current_cooling_kw = _compute_radiative_cooling_kw(get_heat_fraction())
-	current_heat_kj = clampf(current_heat_kj + (_current_heating_kw - _current_cooling_kw) * delta, 0.0, heat_capacity_kj)
+	if not hold_at_start and not is_wrecked:
+		_step_thermal_system(delta, active_throttle, overburn_burn_fraction)
 
-	# In-universe thermal safety interlock: cuts off Overburn at 100% until cooled below recovery threshold
-	if current_heat_kj >= heat_capacity_kj - 0.001:
-		overburn_locked_out = true
-	elif overburn_locked_out and get_heat_fraction() <= overheat_recovery_fraction:
-		overburn_locked_out = false
-
+	_step_wreck_z_drift(delta)
 	_update_exhaust_visual(active_throttle, is_overburning)
 	_update_rcs_visuals(applied_rcs_throttles, delta)
 	_update_telemetry()
+
+
+func has_hms() -> bool:
+	return installed_hms != null and installed_hms is HeatManagementPartScript
+
+
+func set_module_external_heat(module_name: String, kw: float) -> void:
+	for entry in _modular_parts:
+		if String(entry["name"]) == module_name:
+			entry["external_heat_kw"] = maxf(kw, 0.0)
+			return
+
+
+func add_module_external_heat(module_name: String, kw: float) -> void:
+	for entry in _modular_parts:
+		if String(entry["name"]) == module_name:
+			entry["external_heat_kw"] = maxf(float(entry["external_heat_kw"]) + kw, 0.0)
+			return
+
+
+func clear_external_heat() -> void:
+	for entry in _modular_parts:
+		entry["external_heat_kw"] = 0.0
+
+
+func get_module_temp_c(module_name: String) -> float:
+	for entry in _modular_parts:
+		if String(entry["name"]) == module_name:
+			return float(entry["temp_c"])
+	return 20.0
+
+
+func get_module_thermal_state(module_name: String) -> Dictionary:
+	for entry in _modular_parts:
+		if String(entry["name"]) == module_name:
+			return {
+				"name": String(entry["name"]),
+				"temp_c": float(entry["temp_c"]),
+				"baseline_temp_c": float(entry["baseline_temp_c"]),
+				"max_temp_c": float(entry["max_temp_c"]),
+				"internal_heat_kw": float(entry["internal_heat_kw"]),
+				"external_heat_kw": float(entry["external_heat_kw"]),
+				"hms_tap_fraction": float(entry["hms_tap_fraction"]),
+				"melted": bool(entry["melted"]),
+			}
+	return {}
+
+
+func get_hottest_module_info() -> Dictionary:
+	var best_name := ""
+	var best_temp := 20.0
+	var best_max := 100.0
+	var best_frac := 0.0
+	for entry in _modular_parts:
+		var base_t: float = entry["baseline_temp_c"]
+		var max_t: float = entry["max_temp_c"]
+		var cur_t: float = entry["temp_c"]
+		var frac := clampf((cur_t - base_t) / maxf(max_t - base_t, 1.0), 0.0, 1.0)
+		if best_name.is_empty() or frac > best_frac:
+			best_name = String(entry["name"])
+			best_temp = cur_t
+			best_max = max_t
+			best_frac = frac
+	return {
+		"name": best_name,
+		"temp_c": best_temp,
+		"max_temp_c": best_max,
+		"fraction": best_frac,
+	}
+
+
+func get_hottest_module_fraction() -> float:
+	return float(get_hottest_module_info()["fraction"])
+
+
+func _reset_module_thermals() -> void:
+	for entry in _modular_parts:
+		entry["temp_c"] = float(entry["baseline_temp_c"])
+		entry["internal_heat_kw"] = 0.0
+		entry["external_heat_kw"] = 0.0
+		entry["melted"] = false
+		var shape_poly: Polygon2D = entry.get("shape", null)
+		if is_instance_valid(shape_poly):
+			shape_poly.color = entry["base_shape_color"] as Color
+
+
+func _compute_module_thermal_capacity_kj_per_c(entry: Dictionary) -> float:
+	var role: int = entry["role"]
+	var hull_mass_kg := maxf(installed_hull.mass_kg, 0.0) if installed_hull != null else 0.0
+	var thruster_mass_kg := maxf(installed_thruster.mass_kg, 0.0) if installed_thruster != null else 0.0
+	var eff_mass_kg := 0.0
+	if _initial_total_hull_weight > 0.0:
+		eff_mass_kg += hull_mass_kg * (float(entry["hull_mass_weight"]) / _initial_total_hull_weight)
+	if role == ShipModuleScript.ModuleRole.MAIN_ENGINE:
+		eff_mass_kg += thruster_mass_kg
+	elif role == ShipModuleScript.ModuleRole.FUEL_TANK:
+		eff_mass_kg += 0.15 * maxf(fuel_mass, 0.0)
+	var thin_wall_scale := pow(maxf(eff_mass_kg, 0.25), 2.0 / 3.0)
+	return maxf(thin_wall_scale * float(entry["specific_heat_kj_per_kg_c"]), 0.02)
+
+
+func _update_module_thermal_glow(entry: Dictionary) -> void:
+	var shape_poly: Polygon2D = entry.get("shape", null)
+	if not is_instance_valid(shape_poly):
+		return
+	var base_col: Color = entry["base_shape_color"]
+	if bool(entry["melted"]):
+		shape_poly.color = base_col.lerp(Color(0.14, 0.10, 0.10, 1.0), 0.72)
+		return
+	var base_t: float = entry["baseline_temp_c"]
+	var max_t: float = entry["max_temp_c"]
+	var cur_t: float = entry["temp_c"]
+	var frac := clampf((cur_t - base_t) / maxf(max_t - base_t, 1.0), 0.0, 1.0)
+	if frac <= 0.12:
+		shape_poly.color = base_col
+	elif frac <= 0.68:
+		var t := (frac - 0.12) / 0.56
+		shape_poly.color = base_col.lerp(Color(1.0, 0.24, 0.08, 1.0), t)
+	else:
+		var t := (frac - 0.68) / 0.32
+		shape_poly.color = Color(1.0, 0.24, 0.08, 1.0).lerp(Color(1.0, 0.88, 0.58, 1.0), t)
+
+
+func _step_thermal_system(delta: float, active_throttle: float, overburn_burn_fraction: float) -> void:
+	if delta <= 0.0:
+		return
+
+	var engine_ob_heat_kw := installed_thruster.overburn_heat_kw if installed_thruster != null else 44.0
+	var engine_normal_heat_kw := (
+		installed_thruster.get_normal_burn_heat_kw()
+		if installed_thruster != null
+		else (engine_ob_heat_kw * 0.024)
+	)
+	var active_engine_heat_kw := 0.0
+	if _has_main_engine:
+		if is_overburning:
+			active_engine_heat_kw = engine_ob_heat_kw * overburn_burn_fraction
+		elif active_throttle > 0.01:
+			active_engine_heat_kw = engine_normal_heat_kw * active_throttle
+
+	var hms_active := has_hms()
+	var bus_cap_kj := heat_capacity_kj if hms_active else 0.0
+
+	# Legacy non-modular hull fallback
+	if _modular_parts.is_empty():
+		_current_heating_kw = active_engine_heat_kw
+		if hms_active and bus_cap_kj > 0.001:
+			_current_cooling_kw = _compute_radiative_cooling_kw(get_heat_fraction())
+			current_heat_kj = clampf(current_heat_kj + (_current_heating_kw - _current_cooling_kw) * delta, 0.0, bus_cap_kj)
+			if _hms_safety_interlock:
+				if current_heat_kj >= bus_cap_kj - 0.001:
+					overburn_locked_out = true
+				elif overburn_locked_out and get_heat_fraction() <= overheat_recovery_fraction:
+					overburn_locked_out = false
+			else:
+				overburn_locked_out = false
+		else:
+			_current_cooling_kw = 0.0
+			current_heat_kj = 0.0
+			overburn_locked_out = false
+		return
+
+	# Stage 1: Compute per-module dual heat inputs (internal + external), thermal capacity,
+	# remaining headroom H_i, and one-way local HMS pipe pull request.
+	var count := _modular_parts.size()
+	var total_in := PackedFloat32Array()
+	var caps := PackedFloat32Array()
+	var headrooms := PackedFloat32Array()
+	var wanted_pull := PackedFloat32Array()
+	var actual_pull := PackedFloat32Array()
+	total_in.resize(count)
+	caps.resize(count)
+	headrooms.resize(count)
+	wanted_pull.resize(count)
+	actual_pull.resize(count)
+
+	var sum_total_in := 0.0
+	var sum_wanted_pull := 0.0
+
+	for i in count:
+		var entry: Dictionary = _modular_parts[i]
+		var role: int = entry["role"]
+		var int_kw: float = float(entry["natural_idle_heat_kw"])
+		if role == ShipModuleScript.ModuleRole.MAIN_ENGINE and _has_main_engine and not bool(entry["melted"]):
+			int_kw += active_engine_heat_kw
+		entry["internal_heat_kw"] = int_kw
+
+		var ext_kw := maxf(float(entry["external_heat_kw"]), 0.0)
+		var q_in := int_kw + ext_kw
+		var cap_per_c := _compute_module_thermal_capacity_kj_per_c(entry)
+		var base_t: float = entry["baseline_temp_c"]
+		var max_t: float = entry["max_temp_c"]
+		var cur_t: float = entry["temp_c"]
+		var h_i := maxf((max_t - cur_t) * cap_per_c, 0.001)
+
+		var pipe_cap := _current_transfer_rate_kw * float(entry["hms_tap_fraction"]) if hms_active else 0.0
+		var cooldown_kw := (maxf(cur_t - base_t, 0.0) * cap_per_c) / delta
+		var req_pull := minf(q_in + cooldown_kw, pipe_cap)
+
+		total_in[i] = q_in
+		caps[i] = cap_per_c
+		headrooms[i] = h_i
+		wanted_pull[i] = req_pull
+		sum_total_in += q_in
+		sum_wanted_pull += req_pull
+
+	_current_heating_kw = sum_total_in
+
+	# Stage 2: Main Bus Stefan-Boltzmann T^4 radiation and available bus acceptance budget.
+	var bus_accept_kw := 0.0
+	if hms_active and bus_cap_kj > 0.001:
+		_current_cooling_kw = _compute_radiative_cooling_kw(get_heat_fraction())
+		bus_accept_kw = maxf(((bus_cap_kj - current_heat_kj) / delta) + _current_cooling_kw, 0.0)
+	else:
+		_current_cooling_kw = 0.0
+		bus_accept_kw = 0.0
+
+	# Stage 3: Bus Allocation — full absorption when unsaturated, or Closed-Form Equal-TTO
+	# water-filling when the Main Bus is saturated at 100%.
+	var total_bus_in_kw := 0.0
+	if sum_wanted_pull <= bus_accept_kw + 1e-5:
+		for i in count:
+			actual_pull[i] = wanted_pull[i]
+		total_bus_in_kw = sum_wanted_pull
+	elif bus_accept_kw > 1e-5:
+		var active_indices: Array[int] = []
+		for i in count:
+			if wanted_pull[i] > 1e-5:
+				active_indices.append(i)
+		var remaining_budget := bus_accept_kw
+		for _pass in range(count):
+			if active_indices.is_empty():
+				break
+			var sum_in_active := 0.0
+			var sum_h_active := 0.0
+			for idx in active_indices:
+				sum_in_active += total_in[idx]
+				sum_h_active += headrooms[idx]
+			if sum_h_active <= 0.0:
+				break
+
+			var q_over := sum_in_active - remaining_budget
+			if q_over <= 0.0:
+				# Remaining active parts can all be serviced within remaining_budget (cap cooldown share)
+				var sum_req := 0.0
+				for idx in active_indices:
+					sum_req += wanted_pull[idx]
+				var scale := minf(remaining_budget / maxf(sum_req, 1e-5), 1.0)
+				for idx in active_indices:
+					actual_pull[idx] = wanted_pull[idx] * scale
+				break
+
+			var next_active: Array[int] = []
+			var any_clamped := false
+			for idx in active_indices:
+				var q_net_target := q_over * (headrooms[idx] / sum_h_active)
+				var ideal_pull := total_in[idx] - q_net_target
+				if ideal_pull <= 0.0:
+					actual_pull[idx] = 0.0
+					any_clamped = true
+				elif ideal_pull >= wanted_pull[idx]:
+					actual_pull[idx] = wanted_pull[idx]
+					remaining_budget = maxf(remaining_budget - wanted_pull[idx], 0.0)
+					any_clamped = true
+				else:
+					actual_pull[idx] = ideal_pull
+					next_active.append(idx)
+			if not any_clamped:
+				break
+			active_indices = next_active
+
+		for i in count:
+			total_bus_in_kw += actual_pull[i]
+
+	# Update Main Thermal Bus energy & safety interlock
+	if hms_active and bus_cap_kj > 0.001:
+		current_heat_kj = clampf(current_heat_kj + (total_bus_in_kw - _current_cooling_kw) * delta, 0.0, bus_cap_kj)
+		if _hms_safety_interlock:
+			if current_heat_kj >= bus_cap_kj - 0.001:
+				overburn_locked_out = true
+			elif overburn_locked_out and get_heat_fraction() <= overheat_recovery_fraction:
+				overburn_locked_out = false
+		else:
+			overburn_locked_out = false
+	else:
+		current_heat_kj = 0.0
+		overburn_locked_out = false
+
+	# Stage 4: Integrate isolated module temperatures, update diegetic thermal glow, and handle meltdowns.
+	var melted_trusses: Array[Dictionary] = []
+	var fatal_reason := ""
+
+	for i in count:
+		var entry: Dictionary = _modular_parts[i]
+		var base_t: float = entry["baseline_temp_c"]
+		var max_t: float = entry["max_temp_c"]
+		var net_kw := total_in[i] - actual_pull[i]
+		var new_t := maxf(float(entry["temp_c"]) + (net_kw * delta) / caps[i], base_t)
+		entry["temp_c"] = new_t
+
+		if new_t >= max_t and not bool(entry["melted"]):
+			entry["melted"] = true
+			var mod_name: String = entry["name"]
+			var role: int = entry["role"]
+			module_overheated.emit(mod_name, new_t)
+
+			if role == ShipModuleScript.ModuleRole.TRANSMITTER:
+				if fatal_reason.is_empty():
+					fatal_reason = "SIGNAL LOST"
+			elif role == ShipModuleScript.ModuleRole.FUEL_TANK:
+				fatal_reason = "HULL RUPTURE"
+			elif role == ShipModuleScript.ModuleRole.MAIN_ENGINE:
+				_has_main_engine = false
+				_hull_damaged = true
+				is_overburning = false
+				_update_exhaust_visual(0.0, false)
+				_recalculate_propulsion()
+				if _rcs_nozzles.is_empty() and fatal_reason.is_empty():
+					fatal_reason = "PROPULSION LOST"
+			else:
+				melted_trusses.append(entry)
+
+		_update_module_thermal_glow(entry)
+
+	# Detach any thermally sheared structural trusses cleanly
+	if not melted_trusses.is_empty() and fatal_reason.is_empty():
+		var ppm := maxf(pixels_per_meter, 0.001)
+		var ship_com_world := global_transform * center_of_mass
+		for entry in melted_trusses:
+			var part_node: Node2D = entry["node"]
+			if not is_instance_valid(part_node):
+				continue
+			var props := _compute_module_mass_and_inertia(entry)
+			var part_com_world := global_transform * ((props["com_ship_m"] as Vector2) * ppm)
+			var r_px := part_com_world - ship_com_world
+			var v_part := linear_velocity + Vector2(-angular_velocity * r_px.y, angular_velocity * r_px.x)
+			var out_dir := r_px.normalized() if r_px.length_squared() > 0.1 else Vector2.RIGHT
+			_execute_detach_module({
+				"part_node": part_node,
+				"impact_g": 0.0,
+				"enter_z_immediately": false,
+				"mass": props["mass"],
+				"inertia": props["inertia"],
+				"com_ship_m": props["com_ship_m"],
+				"v_debris_px": v_part + out_dir * (1.2 * ppm),
+				"w_debris": angular_velocity,
+				"push_normal": out_dir,
+				"emit_signal": false,
+			})
+
+	if not fatal_reason.is_empty() and not is_wrecked:
+		is_wrecked = true
+		controls_locked = true
+		is_overburning = false
+		_execute_fatal_wreck(fatal_reason, 0.0, linear_velocity, angular_velocity, true)
 
 
 func _allocate_rcs_nozzles(
@@ -1825,6 +2499,11 @@ func _update_telemetry() -> void:
 		if installed_rcs != null
 		else "None"
 	)
+	var hms_label := (
+		"[T%d] %s (%.0f kW xfer)" % [installed_hms.tech_tier, installed_hms.part_name, _current_transfer_rate_kw]
+		if has_hms()
+		else "NONE (UNCOOLED)"
+	)
 	var warning_line := ""
 	if not _size_warnings.is_empty():
 		warning_line = "\n[!] SIZE MISMATCH: %s" % ", ".join(_size_warnings)
@@ -1839,8 +2518,16 @@ func _update_telemetry() -> void:
 
 	var heat_pct := get_heat_fraction() * 100.0
 	var hull_temp_k := get_hull_temp_k()
+	var hottest := get_hottest_module_info()
+	var hottest_str := (
+		"%s %.0f/%.0f°C" % [str(hottest["name"]), float(hottest["temp_c"]), float(hottest["max_temp_c"])]
+		if not str(hottest["name"]).is_empty()
+		else "N/A"
+	)
 	var heat_tag := ""
-	if overburn_locked_out:
+	if not has_hms():
+		heat_tag = " [NO HMS]"
+	elif overburn_locked_out:
 		heat_tag = " [OVERHEAT LOCKOUT]"
 	elif is_overburning:
 		heat_tag = " [OVERBURN]"
@@ -1849,8 +2536,9 @@ func _update_telemetry() -> void:
 		"SHIP: %s\n"
 		+ "HULL: %s\n"
 		+ "ENG: %s | RCS: %s\n"
+		+ "HMS: %s\n"
 		+ "FUEL: %.1f / %.1f kg (%.0f%%)\n"
-		+ "HEAT: %.0f%% (%.0f K) | RAD: %.1f/%.0f kW%s\n"
+		+ "HEAT: %.0f%% (%.0f K) | RAD: %.1f/%.0f kW | MAX: %s%s\n"
 		+ "MASS: %.1f kg (Dry: %.1f kg)\n"
 		+ "INERTIA: %.1f kg·m² | TURN: %.1f rad/s²\n"
 		+ "RCS (%d noz): %.2f kN/noz | %.2f kN·m\n"
@@ -1862,6 +2550,7 @@ func _update_telemetry() -> void:
 		hull_label,
 		eng_label,
 		rcs_label,
+		hms_label,
 		fuel_mass,
 		_initial_fuel_mass,
 		fuel_pct,
@@ -1869,6 +2558,7 @@ func _update_telemetry() -> void:
 		hull_temp_k,
 		_current_cooling_kw,
 		_current_max_cooling_kw,
+		hottest_str,
 		heat_tag,
 		mass,
 		_dry_mass,

@@ -54,6 +54,11 @@ var _ship: RigidBody2D = null
 var _track: Node = null
 var _offset_velocity: Vector2 = Vector2.ZERO
 var _needs_snap: bool = true
+var _swoop_active: bool = false
+var _swoop_elapsed: float = 0.0
+var _swoop_duration: float = 1.0
+var _swoop_from_world: Vector2 = Vector2.ZERO
+var _swoop_from_zoom: float = 1.0
 
 
 func _ready() -> void:
@@ -64,6 +69,7 @@ func _ready() -> void:
 	offset = Vector2.ZERO
 	_offset_velocity = Vector2.ZERO
 	_needs_snap = true
+	_swoop_active = false
 
 
 func _bind_track() -> void:
@@ -81,7 +87,27 @@ func _on_track_generated(_seed_value: int, _spawn_pos: Vector2, _spawn_rot: floa
 
 func reset_snap() -> void:
 	_offset_velocity = Vector2.ZERO
+	_swoop_active = false
 	_needs_snap = true
+
+
+func get_camera_world_center() -> Vector2:
+	if _ship != null:
+		return _ship.global_position + offset
+	return global_position
+
+
+func start_respawn_swoop(from_world_pos: Vector2, from_zoom: float, duration_s: float = 1.0) -> void:
+	_swoop_active = true
+	_swoop_elapsed = 0.0
+	_swoop_duration = maxf(duration_s, 0.05)
+	_swoop_from_world = from_world_pos
+	_swoop_from_zoom = maxf(from_zoom, 0.05)
+	_offset_velocity = Vector2.ZERO
+	_needs_snap = false
+	if _ship != null:
+		offset = _swoop_from_world - _ship.global_position
+		zoom = Vector2(_swoop_from_zoom, _swoop_from_zoom)
 
 
 func _compute_course_zoom(sightline_dist_px: float) -> float:
@@ -130,7 +156,7 @@ func _process(delta: float) -> void:
 		var raw_lead := (blended_anchor - _ship.global_position) * anchor_lead_weight
 
 		# Clamp inside an elliptical viewport margin using the active zoom so the ship never leaves view
-		var ref_zoom := maxf(zoom.x if not _needs_snap else target_zoom_scalar, 0.05)
+		var ref_zoom := maxf(zoom.x if (not _needs_snap and not _swoop_active) else target_zoom_scalar, 0.05)
 		var max_x := (vp_size.x / ref_zoom) * max_lead_screen_fraction
 		var max_y := (vp_size.y / ref_zoom) * max_lead_screen_fraction
 		var norm_x := raw_lead.x / maxf(max_x, 1.0)
@@ -140,6 +166,30 @@ func _process(delta: float) -> void:
 			target_offset = raw_lead / ellip_len
 		else:
 			target_offset = raw_lead
+
+	# Smooth ease-in-out swoop from previous drone over to the respawned checkpoint drone
+	if _swoop_active:
+		_swoop_elapsed += delta
+		var t := clampf(_swoop_elapsed / _swoop_duration, 0.0, 1.0)
+		# Quintic smoothstep: silky start, smooth glide, gentle landing with zero pop
+		var eased := t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+		var target_world := _ship.global_position + target_offset
+		var cur_world := _swoop_from_world.lerp(target_world, eased)
+		offset = cur_world - _ship.global_position
+
+		# Subtle mid-swoop zoom pullback on longer swoops so the track sweeps gracefully below
+		var base_zoom := lerpf(_swoop_from_zoom, target_zoom_scalar, eased)
+		var swoop_dist := _swoop_from_world.distance_to(target_world)
+		var arc_pull := clampf((swoop_dist - 800.0) / 3600.0, 0.0, 0.30) * sin(t * PI)
+		var cur_zoom := maxf(base_zoom * (1.0 - arc_pull), wide_zoom * 0.85)
+		zoom = Vector2(cur_zoom, cur_zoom)
+
+		if t >= 1.0:
+			_swoop_active = false
+			offset = target_offset
+			zoom = Vector2(target_zoom_scalar, target_zoom_scalar)
+			_offset_velocity = Vector2.ZERO
+		return
 
 	# Snap cleanly on initial frame or fresh track generation (no dragging across the map)
 	if _needs_snap:

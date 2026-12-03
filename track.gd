@@ -466,6 +466,24 @@ func get_spawn_rotation() -> float:
 	return tangent.angle() + PI * 0.5
 
 
+func get_checkpoint_spawn(cleared_count: int) -> Dictionary:
+	if cleared_count <= 0 or checkpoint_gates.is_empty():
+		return {
+			"position": get_spawn_position(),
+			"rotation": get_spawn_rotation(),
+		}
+	var idx := clampi(cleared_count - 1, 0, checkpoint_gates.size() - 1)
+	var gate: Dictionary = checkpoint_gates[idx]
+	var center_local: Vector2 = gate["center"]
+	var tangent: Vector2 = (gate["tangent"] as Vector2).normalized()
+	if tangent.length_squared() < 0.5:
+		tangent = Vector2.RIGHT
+	return {
+		"position": to_global(center_local),
+		"rotation": tangent.angle() + PI * 0.5,
+	}
+
+
 func save_current_track() -> bool:
 	var records: Array = []
 

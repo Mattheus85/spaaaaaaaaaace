@@ -64,14 +64,24 @@ func _draw() -> void:
 	var locked_out := false
 	var overburning := false
 	var recovery_frac := 0.25
+	var has_hms := true
+	var hottest_part_frac := 0.0
 	if _ship != null:
 		heat_frac = clampf(float(_ship.get_heat_fraction()), 0.0, 1.0)
+		if _ship.has_method("has_hms"):
+			has_hms = bool(_ship.has_hms())
+		if _ship.has_method("get_hottest_module_fraction"):
+			hottest_part_frac = clampf(float(_ship.get_hottest_module_fraction()), 0.0, 1.0)
 		if "overburn_locked_out" in _ship:
 			locked_out = bool(_ship.overburn_locked_out)
 		if "is_overburning" in _ship:
 			overburning = bool(_ship.is_overburning)
 		if "overheat_recovery_fraction" in _ship:
 			recovery_frac = clampf(float(_ship.overheat_recovery_fraction), 0.0, 1.0)
+
+	# When flying without an HMS, show the hottest part's meltdown progress on the single bar
+	var display_frac := heat_frac if has_hms else hottest_part_frac
+	var danger_pulse := locked_out or hottest_part_frac >= 0.70
 
 	# Bar background
 	draw_rect(rect, bg_color, true)
@@ -80,9 +90,9 @@ func _draw() -> void:
 	var pad := 2.0
 	var inner_w := maxf(rect.size.x - pad * 2.0, 0.0)
 	var inner_h := maxf(rect.size.y - pad * 2.0, 0.0)
-	if heat_frac > 0.001 and inner_w > 0.0 and inner_h > 0.0:
-		var fill_rect := Rect2(Vector2(pad, pad), Vector2(inner_w * heat_frac, inner_h))
-		var bar_col := _heat_color(heat_frac, locked_out)
+	if display_frac > 0.001 and inner_w > 0.0 and inner_h > 0.0:
+		var fill_rect := Rect2(Vector2(pad, pad), Vector2(inner_w * display_frac, inner_h))
+		var bar_col := _heat_color(display_frac, danger_pulse)
 		draw_rect(fill_rect, bar_col, true)
 		# Bright leading edge highlight while actively overburning
 		if overburning and fill_rect.size.x > 4.0:
@@ -92,26 +102,31 @@ func _draw() -> void:
 			)
 			draw_rect(edge_rect, Color(1.0, 1.0, 0.92, 0.85), true)
 
-	# 50% safety-interlock recovery tick line
-	var tick_x := pad + inner_w * recovery_frac
-	draw_line(
-		Vector2(tick_x, pad),
-		Vector2(tick_x, rect.size.y - pad),
-		tick_color,
-		1.5
-	)
+	# Safety-interlock recovery tick line (shown when an HMS is installed)
+	if has_hms:
+		var tick_x := pad + inner_w * recovery_frac
+		draw_line(
+			Vector2(tick_x, pad),
+			Vector2(tick_x, rect.size.y - pad),
+			tick_color,
+			1.5
+		)
 
-	# Crisp outline (turns bright red while locked out)
-	var frame_col := lockout_flash_color if locked_out else border_color
+	# Crisp outline (turns bright red while locked out or a part is critically overheating)
+	var frame_col := lockout_flash_color if danger_pulse else border_color
 	draw_rect(rect, frame_col, false, 1.5)
 
 	# Centered status readout
 	var font := ThemeDB.fallback_font
 	if font != null:
-		var pct := int(round(heat_frac * 100.0))
+		var pct := int(round(display_frac * 100.0))
 		var label_text := "HEAT %d%%" % pct
-		if locked_out:
+		if not has_hms:
+			label_text = "NO HMS — PART TEMP %d%%" % pct
+		elif locked_out:
 			label_text = "OVERHEAT LOCKOUT  %d%%" % pct
+		elif hottest_part_frac >= 0.60:
+			label_text = "PART OVERHEAT  %d%%" % int(round(heat_frac * 100.0))
 		elif overburning:
 			label_text = "OVERBURN  %d%%" % pct
 

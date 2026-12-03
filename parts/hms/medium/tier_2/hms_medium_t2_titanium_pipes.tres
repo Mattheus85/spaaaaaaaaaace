@@ -1,0 +1,15 @@
+[gd_resource type="Resource" script_class="HeatManagementPart" format=3]
+
+[ext_resource type="Script" path="res://parts/hms_part.gd" id="1_script"]
+
+[resource]
+script = ExtResource("1_script")
+part_name = "Vector Titanium Heat-Pipe Fins"
+tech_tier = 2
+size_class = 1
+mass_kg = 11.0
+description = "Tier 2 vapor-chamber titanium heat pipes with high-temp emissive coating."
+heat_capacity_kj = 231.0
+max_radiative_cooling_kw = 44.6
+transfer_rate_kw = 135.0
+overburn_safety_interlock = true

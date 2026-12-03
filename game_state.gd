@@ -29,6 +29,7 @@ const SIZE_BLURBS: PackedStringArray = [
 const HULL_TIER_SLUGS: PackedStringArray = ["steel", "titanium", "carbon", "exotic"]
 const ENGINE_TIER_SLUGS: PackedStringArray = ["chemical", "ntr", "fusion", "exotic"]
 const RCS_TIER_SLUGS: PackedStringArray = ["hydrazine", "resistojet", "plasma", "exotic"]
+const HMS_TIER_SLUGS: PackedStringArray = ["pumped_panels", "titanium_pipes", "carbon_fins", "droplet_curtain"]
 const TIER_NAMES: PackedStringArray = [
 	"Tier 1 — Chemical",
 	"Tier 2 — Nuclear Thermal",
@@ -209,13 +210,15 @@ func compute_ship_stats(weight_class: int, tech_tier: int) -> Dictionary:
 	var hull := load("res://parts/hulls/%s/tier_%d/hull_%s_t%d_%s.tres" % [s_key, t, s_key, t, HULL_TIER_SLUGS[t - 1]]) as HullPart
 	var thruster := load("res://parts/thrusters/%s/tier_%d/thruster_%s_t%d_%s.tres" % [s_key, t, s_key, t, ENGINE_TIER_SLUGS[t - 1]]) as ThrusterPart
 	var rcs := load("res://parts/rcs/%s/tier_%d/rcs_%s_t%d_%s.tres" % [s_key, t, s_key, t, RCS_TIER_SLUGS[t - 1]]) as RCSPart
+	var hms := load("res://parts/hms/%s/tier_%d/hms_%s_t%d_%s.tres" % [s_key, t, s_key, t, HMS_TIER_SLUGS[t - 1]]) as ShipPart
 	var aux := load("res://parts/aux/aux_avionics_basic.tres") as ShipPart
 
 	if hull == null or thruster == null or rcs == null:
 		return {}
 
+	var hms_mass := hms.mass_kg if hms != null else 0.0
 	var aux_mass := aux.mass_kg if aux != null else 0.0
-	var dry_mass := hull.mass_kg + thruster.mass_kg + rcs.mass_kg + aux_mass
+	var dry_mass := hull.mass_kg + thruster.mass_kg + rcs.mass_kg + hms_mass + aux_mass
 	var fuel_cap := hull.fuel_capacity_kg
 	var wet_mass := dry_mass + fuel_cap
 	var r := maxf(hull.inertia_radius_m, 0.01)
@@ -231,10 +234,15 @@ func compute_ship_stats(weight_class: int, tech_tier: int) -> Dictionary:
 	var full_burn_rate := max_thrust_n / maxf(thruster.specific_impulse * STANDARD_GRAVITY, 0.01)
 	var burn_time_s := fuel_cap / maxf(full_burn_rate, 0.001)
 
+	var heat_cap_kj: float = float(hms.get("heat_capacity_kj")) if hms != null else hull.heat_capacity_kj
+	var max_cool_kw: float = float(hms.get("max_radiative_cooling_kw")) if hms != null else hull.max_radiative_cooling_kw
+	var transfer_kw: float = float(hms.get("transfer_rate_kw")) if hms != null else 0.0
+
 	return {
 		"hull_name": hull.part_name,
 		"engine_name": thruster.part_name,
 		"rcs_name": rcs.part_name,
+		"hms_name": hms.part_name if hms != null else "None",
 		"dry_mass": dry_mass,
 		"wet_mass": wet_mass,
 		"fuel_cap": fuel_cap,
@@ -244,8 +252,9 @@ func compute_ship_stats(weight_class: int, tech_tier: int) -> Dictionary:
 		"turn_wet_rad_s2": turn_wet,
 		"isp": thruster.specific_impulse,
 		"burn_time_s": burn_time_s,
-		"heat_cap_kj": hull.heat_capacity_kj,
-		"max_cool_kw": hull.max_radiative_cooling_kw,
+		"heat_cap_kj": heat_cap_kj,
+		"max_cool_kw": max_cool_kw,
+		"transfer_rate_kw": transfer_kw,
 		"overburn_heat_kw": thruster.overburn_heat_kw,
 	}
 

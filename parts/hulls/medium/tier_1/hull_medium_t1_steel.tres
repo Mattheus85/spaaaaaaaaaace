@@ -9,5 +9,5 @@ hull_scene = ExtResource("2_scene")
 heat_capacity_kj = 165.0
 max_radiative_cooling_kw = 29.7
 part_name = "Vector Steel Frame"
-mass_kg = 120.0
+mass_kg = 106.0
 description = "Tier 1 budget orbital alloy airframe."

@@ -1,0 +1,15 @@
+[gd_resource type="Resource" script_class="HeatManagementPart" format=3]
+
+[ext_resource type="Script" path="res://parts/hms_part.gd" id="1_script"]
+
+[resource]
+script = ExtResource("1_script")
+part_name = "Dart Carbon-Carbon Fins"
+tech_tier = 3
+size_class = 0
+mass_kg = 5.0
+description = "Tier 3 ultralight carbon-carbon high-temperature radiator array built for Fusion loads."
+heat_capacity_kj = 195.0
+max_radiative_cooling_kw = 40.0
+transfer_rate_kw = 108.0
+overburn_safety_interlock = true

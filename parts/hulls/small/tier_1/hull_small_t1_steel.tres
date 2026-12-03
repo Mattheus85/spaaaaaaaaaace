@@ -11,5 +11,5 @@ inertia_radius_m = 0.9
 rcs_lever_arm_m = 1.0
 part_name = "Dart Steel Frame"
 size_class = 0
-mass_kg = 82.0
+mass_kg = 74.0
 description = "Tier 1 budget orbital alloy airframe."

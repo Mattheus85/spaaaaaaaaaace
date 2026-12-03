@@ -8,6 +8,7 @@ extends Resource
 @export var hull: HullPart
 @export var thruster: ThrusterPart
 @export var rcs: RCSPart
+@export var hms: ShipPart
 @export var aux_parts: Array[ShipPart] = []
 
 
@@ -28,6 +29,11 @@ func get_size_warnings() -> PackedStringArray:
 		warnings.append(
 			"%s (%s) does not fit %s hull"
 			% [rcs.part_name, ShipPart.size_class_name(rcs.size_class), hull_size_label]
+		)
+	if hms != null and not hms.fits_hull_size(hull_size):
+		warnings.append(
+			"%s (%s) does not fit %s hull"
+			% [hms.part_name, ShipPart.size_class_name(hms.size_class), hull_size_label]
 		)
 	for aux in aux_parts:
 		if aux != null and not aux.fits_hull_size(hull_size):

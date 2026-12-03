@@ -22,3 +22,15 @@ enum ModuleRole {
 ## Multiplier applied to shear_g_limit when impact force pushes straight along the
 ## module's axial centerline into the hub (compression) vs perpendicular (90 deg shear).
 @export_range(1.0, 5.0, 0.1) var axial_strength_multiplier: float = 2.2
+
+@export_group("Thermal Properties")
+## Normal cool operating temperature (C) when the HMS keeps up with incoming heat.
+@export var baseline_temp_c: float = 20.0
+## Thermal failure temperature (C): Transmitter ~100 C, FuelTank ~220 C, Truss ~400 C, MainEngine ~600 C.
+@export_range(50.0, 2000.0, 5.0) var max_temp_c: float = 400.0
+## Effective thin-wall specific heat factor used with m^(2/3) surface scaling (kJ / (kg^(2/3) * C)).
+@export_range(0.01, 2.0, 0.005) var specific_heat_kj_per_kg_c: float = 0.045
+## Continuous baseline heat (kW) generated naturally by this module (e.g. 0.2 kW avionics idle).
+@export_range(0.0, 50.0, 0.1) var natural_idle_heat_kw: float = 0.0
+## Fraction of the ship's HMS transfer_rate_kw plumbed to this module (1.0 Engine, 0.50 Tank/Truss, 0.35 Transmitter).
+@export_range(0.0, 1.0, 0.05) var hms_tap_fraction: float = 0.50

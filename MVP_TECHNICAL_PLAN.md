@@ -25,35 +25,35 @@
   * Top-right corner minimap (`minimap.gd`) showing track walls, start marker, and live ship chevron (flip-and-burn projection kept in code, toggled off by default).
   * 3-zone honest course-sightline camera (`ship_camera.gd`) following a heavily smoothed gentle-arc camera rail with a critically damped spring (`close_zoom = 1.50` in tight turns, `default_zoom = 1.15` normal, `wide_zoom = 0.85` on major straights).
 
-### Thermal System & Overburn Propulsion (Implemented MVP + Post-MVP Balance Plan)
-* **Overburn (Emergency Thrust Augmentation — Implemented):**
-  * Triggered via dedicated `overburn` bind: fires the main engine at **full throttle × `200%` thrust (`2.0×`)** at the cost of **`400%` fuel consumption (`4.0×`)** (effectively halving `I_sp` like real-world propellant-injected thrust augmentation) and heavy thermal buildup.
-  * Solves zero-G braking emergencies without fake arcade brakes: lets pilots burn extra fuel and thermal headroom to save a missed braking point or launch hard out of a hairpin.
-* **Ship Thermal Pool, Stefan-Boltzmann Radiation & Safety Interlock (Implemented):**
-  * Engine adds `overburn_heat_kw` while overburning; hull radiates heat continuously via exact **Stefan-Boltzmann `T⁴` cooling** (`300 K → 650 K`, so hot hulls radiate dramatically faster than cool hulls, rewarding redline management).
-  * **Default Safety Interlock:** At `100%` heat, the engine's onboard thermal safety cuts off **Overburn only** until heat drops below `25%`, while normal `100%` main thrust remains usable.
-  * **Future Safety-Disabled / Jailbroken Engines:** Specialized high-risk engines or manufacturer mods can disable the thermal safety interlock, allowing pilots to push past `100%` heat for desperate saves at the risk of **permanently burning out the engine** (forcing deployment of the next RC drone stock in the race).
-* **Part Stat Ownership & Post-MVP Cooling Rebalance:**
-  * **Heat Generation (`ThrusterPart`):** Each engine defines `overburn_heat_kw` (scaling up across Chemical → NTR → Fusion → Exotic), allowing cool-running vs. hot-running engine perks across tiers and manufacturers.
-  * **Baseline Passive Cooling (`HullPart`):** Single-part baseline cooling (`max_radiative_cooling_kw`, `heat_capacity_kj`) lives on the **Hull**, scaling with material tier (`Steel → Titanium → Carbon → Exotic`) and hull size.
-  * **Internal Chassis Thermal Bus & Optional `aux_parts` Architecture:**
-    * Every ship chassis includes a built-in **Internal Thermal Bus** wired to standardized symmetric side hardpoints (`AuxMountPort` / `AuxMountStarboard`). Heat producers (Main Engine Overburn, own Lasers, incoming enemy Lasers) all dump into this shared thermal pool.
-    * Heat management systems are **optional `aux_parts`** rather than a mandatory core slot: a ship *can* fly naked (minimum mass/inertia, tiny bare-chassis vacuum trickle cooling where Overburn is only a rare panic move) or mount one or more cooling modules onto auxiliary hardpoints.
-  * **MVP vs. Post-MVP Rebalance Note:** Current bare-hull passive cooling is intentionally tuned to be comfortable and self-sufficient for the MVP (before auxiliary modules exist). Once auxiliary cooling parts and lasers are introduced, **bare-hull passive cooling should be nerfed significantly** (down to ~5–10% vacuum trickle) so that realistic space-vacuum heat management is achievable *only* by investing mass and hardpoint space into a dedicated cooling system.
-  * **Future Auxiliary Heat Management Systems (`AuxPart` — Plugging Into Symmetric Hardpoints):**
-    * **Passive Radiators (Continuous `T⁴` Cooling — Fragile External Panels, Zero Ammo):**
-      * `T1`: White Pumped-Fluid Panels (ISS/KSP-style aluminum/ammonia wings, bulky & heavier).
-      * `T2`: Titanium Vapor Heat-Pipe Fins (sleeker, higher temp, faint cherry-red glow).
-      * `T3`: Carbon-Carbon High-Temp Fins (ultralight, glows bright orange-red under Fusion loads).
-      * `T4`: Magnetic Liquid-Droplet / Dust Curtain (real NASA concept — featherlight, huge `T⁴` area, immune to solid wing-snapping on wall scrapes).
-    * **Active Expendable Heat Sinks (Instant Heat Dump — Compact/Armored Box, Sheds Real Mass):**
-      * `T1`: Copper / Steel Thermal Slugs (heavy solid blocks ejected red-hot).
-      * `T2`: Lithium / Beryllium Phase-Change Canisters (latent melting heat, ~2–3× capacity/kg).
-      * `T3`: Ablative Ceramic / Cryo-Salt Pucks (incandescent flash-vapor ejection, light magazine).
-      * `T4`: Exotic Endothermic Metamaterial Cells (colossal fusion-grade thermal absorption).
-    * **Bonus Wildcard Archetype:** *Open-Cycle Cryo-Venting* — boils off cold fuel straight from the main propellant tank to cool rapidly at the direct cost of race fuel.
-* **Thermal HUD Gauge (Implemented):**
-  * GUI-movable/resizable bottom-center heat gauge (`heat_gauge.gd`) that fills `0% → 100%`, shifting smoothly **yellow → orange → red**, with a `25%` safety-recovery tick and crimson pulse during lockout.
+### Thermal System, Heat Management System (HMS) & Per-Part Overheating (Implemented)
+* **Design Philosophy ("Have Your Cake & Eat It Too"):**
+  * The pilot reads **one clean Main Heat Gauge** (`heat_gauge.gd`) during normal flight, while under the hood **every modular ship part is thermally isolated** with its own temperature, heat tolerance, heat capacity, and dual heat inputs.
+  * **No Hidden Chassis Conductivity Trap:** The chassis is *not* a thermal bottleneck. Instead, upgrading your **Heat Management System (`HeatManagementPart`)** upgrades the entire matched cooling loop together — one-way coolant plumbing (`transfer_rate_kw`), main thermal bus storage (`heat_capacity_kj`), and peak Stefan-Boltzmann `T⁴` rejection (`max_radiative_cooling_kw`). Every part does intuitively what its stat sheet says.
+* **Mandatory Core Flight Part — Heat Management System (`parts/hms_part.gd`, 12-Part Catalog):**
+  * Every ship equips a dedicated `HeatManagementPart` (`installed_hms` on `PlayerShip` / `hms` on `ShipData`), scaled across `Small / Medium / Large` × `T1–T4` (`Pumped-Fluid Radiators → Titanium Heat-Pipe Fins → Carbon-Carbon Radiator Fins → Magnetic Droplet Curtain`), mounted symmetrically across `AuxMountPort` / `AuxMountStarboard` so mass adds real radial inertia without offsetting Center of Mass.
+  * Flying "naked" (`installed_hms = null`) is physically valid and sheds real HMS mass, but leaves `transfer_rate_kw = 0` so uncooled thrust/Overburn cooks the Main Engine to failure in ~3 seconds of Overburn.
+  * **Future Active HMS Variants:** Flush armored **Expendable Thermal Slug / Phase-Change Ejector** HMS units (shedding real mass on ejection) and **Open-Cycle Cryo-Venting** (boiling race propellant for emergency dumps) plug directly into the same `HeatManagementPart` slot.
+* **Per-Part Thermal Isolation & Dual Heat Inputs (`ship_module.gd`):**
+  * Parts never conduct heat backward into one another through the bus (a `600 °C` Main Engine never melts a `100 °C` Receiver).
+  * Each `ShipModule` tracks:
+    * `baseline_temp_c` (`20 °C`), `max_temp_c` (failure point: `Transmitter 100 °C`, `FuelTank 220 °C`, `Trusses 400 °C`, `MainEngine 600 °C`), and thin-wall thermal capacity `C_i = m_eff^(2/3) · specific_heat_kj_per_kg_c`.
+    * **Natural Heat (`internal_heat_kw`):** Normal component usage (`0.2 kW` avionics idle on `Transmitter`; `normal_burn_heat_kw` or `overburn_heat_kw` on `MainEngine`).
+    * **Unnatural / External Heat (`external_heat_kw`):** Incoming heat applied directly to that specific module (e.g., an enemy laser hitting that part). Both accumulate cleanly: `Q_in_i = internal_heat_kw + external_heat_kw`.
+    * **HMS Plumbing Tap (`hms_tap_fraction`):** Realistic in-universe pipe sizing (`1.0` on `MainEngine`, `0.50` on `FuelTank`/`Trusses`, `0.35` on delicate low-heat `Transmitter`). Everyday heat stays far below pipe limits, while precision lasers can exploit the smaller tap on sensitive avionics.
+* **4-Stage Per-Tick Solver & Closed-Form Equal-TTO Redistribution (`player_ship.gd`):**
+  1. **Local Transfer Pipe Check:** Each module can push at most `pipe_cap_i = hms.transfer_rate_kw · hms_tap_fraction` into the Main Bus. Any `Q_in_i > pipe_cap_i` (e.g., `Overburn + Enemy Laser` on the engine, or flying without an HMS) immediately heats that module locally even if the Main Bus is below `100%`.
+  2. **Stefan-Boltzmann `T⁴` Bus Rejection:** The Main Bus radiates continuously from `300 K → 650 K` (`Q_rad = max_radiative_cooling_kw · (T⁴ - T_amb⁴) / (T_max⁴ - T_amb⁴)`).
+  3. **Normal Bus Flow (`Σ wanted_pull_i ≤ bus_accept_kw`):** The HMS absorbs 100% of every module's incoming heat (and actively cools any heated module back down toward `20 °C`), keeping all parts safe while the single HUD Heat Gauge rises smoothly.
+  4. **Bus Saturated at `100%` — Closed-Form Equal-TTO Allocation:** When total heat exceeds what the Main Bus can accept, the onboard HMS computer solves for equal **Time-To-Overheat (`T`)** across all threatened parts using each part's remaining thermal headroom `H_i = (max_temp_i - temp_i) · C_i`:
+     * `Q_net_i = Q_over · (H_i / Σ H_j)`, so `actual_pull_i = Q_in_i - Q_net_i`, iteratively clamped to `[0, wanted_pull_i]` (strictly one-way — never heats cold parts).
+     * Automatically prioritizes low-headroom components (`100 °C` Receiver) over high-headroom components (`600 °C` Engine), maximizing total ship survival time.
+* **Overburn Propulsion, Safety Interlock & Visual/Physical Meltdown:**
+  * **Overburn:** Fires the main engine at `200%` thrust / `400%` fuel burn (`overburn_heat_kw`). With a standard HMS (`overburn_safety_interlock = true`), hitting `100%` Main Bus heat locks out Overburn only until bus heat cools below `25%` (normal thrust remains below the `25%` radiative equilibrium so lockout always recovers cleanly). Jailbroken/interlock-disabled HMS units or naked flights bypass lockout at the risk of melting parts.
+  * **Diegetic Visual Warning & Per-Part Thermal Failure:** Hot modules glow smoothly from their base hull color toward cherry-red and incandescent orange-white directly on the ship sprite — zero HUD clutter. Hitting `max_temp_c` destroys that exact module: `Transmitter` → `SIGNAL LOST` (fatal wreck), `FuelTank` → `HULL RUPTURE` (fatal wreck), `MainEngine` → engine burnout (ship drifts on RCS only), `Truss` → thermal weld failure & detachment.
+* **Future Laser Combat & Targeting Triangle:**
+  * Low-tier lasers aim center-mass and act as **HMS-stressing weapons** (saturating the target's Main Bus so Overburn and precision hits break through); high-tier lasers pair with **Targeting Computers** capable of tracking delicate modules (`Transmitter`, `MainEngine`), countered by **Targeting Scramblers** (forcing locks back to center-mass) and upgraded HMS radiators/slugs.
+* **Thermal HUD Gauge (`heat_gauge.gd`):**
+  * GUI-movable/resizable bottom-center heat gauge showing Main Bus `0% → 100%`, shifting smoothly **yellow → orange → red**, with a `25%` safety-recovery tick and crimson pulse during lockout.
 
 ### Post-MVP Phase 1: Modular Ship Assembly, Breakapart Crash Physics & Checkpoint Respawn
 * **Core 5 Visible Modular Ship Parts + Standardized `AuxMount` Sockets:**

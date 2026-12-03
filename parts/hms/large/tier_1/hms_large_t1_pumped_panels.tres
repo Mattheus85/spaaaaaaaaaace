@@ -1,0 +1,15 @@
+[gd_resource type="Resource" script_class="HeatManagementPart" format=3]
+
+[ext_resource type="Script" path="res://parts/hms_part.gd" id="1_script"]
+
+[resource]
+script = ExtResource("1_script")
+part_name = "Titan Pumped-Fluid Radiators"
+tech_tier = 1
+size_class = 2
+mass_kg = 24.0
+description = "Tier 1 aluminum/ammonia pumped coolant loop and heavy radiator panels."
+heat_capacity_kj = 250.0
+max_radiative_cooling_kw = 45.0
+transfer_rate_kw = 155.0
+overburn_safety_interlock = true

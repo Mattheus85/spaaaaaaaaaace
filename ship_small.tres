@@ -5,6 +5,7 @@
 [ext_resource type="Resource" path="res://parts/hulls/small/tier_1/hull_small_t1_steel.tres" id="2_hull"]
 [ext_resource type="Resource" path="res://parts/thrusters/small/tier_1/thruster_small_t1_chemical.tres" id="3_thruster"]
 [ext_resource type="Resource" path="res://parts/rcs/small/tier_1/rcs_small_t1_hydrazine.tres" id="4_rcs"]
+[ext_resource type="Resource" path="res://parts/hms/small/tier_1/hms_small_t1_pumped_panels.tres" id="6_hms"]
 [ext_resource type="Resource" path="res://parts/aux/aux_avionics_basic.tres" id="5_aux"]
 
 [resource]
@@ -13,4 +14,5 @@ ship_name = "Dart (Small)"
 hull = ExtResource("2_hull")
 thruster = ExtResource("3_thruster")
 rcs = ExtResource("4_rcs")
+hms = ExtResource("6_hms")
 aux_parts = Array[ExtResource("1_6totq")]([ExtResource("5_aux")])
